@@ -127,6 +127,54 @@ def repository_name(remote):
     return ""
 
 
+def github_pull_request(repository, branch, head):
+    """Find an unambiguous GitHub PR for a branch in its origin repository."""
+    match = re.fullmatch(r"github\.com/([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)", repository or "")
+    if not match or not branch:
+        return {}
+    owner, repo = (part.lower() for part in match.groups())
+    if repo in {".", ".."}:
+        return {}
+    try:
+        result = subprocess.run(
+            [
+                "gh", "api", "--hostname", "github.com", "--method", "GET",
+                f"repos/{owner}/{repo}/pulls", "-f", f"head={owner}:{branch}",
+                "-f", "state=all", "-F", "per_page=2",
+                "--jq", "[.[] | {number, created_at, state, head_sha: .head.sha}]",
+            ],
+            env={**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        matches = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+    if not isinstance(matches, list) or len(matches) != 1 or not isinstance(matches[0], dict):
+        return {}
+
+    pull = matches[0]
+    number = pull.get("number")
+    opened_at = pull.get("created_at")
+    if type(number) is not int or number < 1 or not isinstance(opened_at, str):
+        return {}
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", opened_at, re.ASCII):
+        return {}
+    # A closed PR can belong to an earlier use of this branch name.
+    exact_closed_match = pull.get("state") == "closed" and head and pull.get("head_sha") == head
+    if pull.get("state") != "open" and not exact_closed_match:
+        return {}
+    return {
+        "pull_request_id": f"{owner}/{repo}#{number}",
+        "pull_request_provider": "github",
+        "pull_request_opened_at": opened_at,
+    }
+
+
 def git_layout(cwd):
     # Let Git handle explicit environment overrides and nonstandard repositories.
     if GIT_LAYOUT_OVERRIDES.intersection(os.environ) or any(key.startswith("GIT_CONFIG") for key in os.environ):
@@ -751,6 +799,14 @@ def snapshot(
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
+    pull_request = state.get("github_pull_request")
+    if pull_request:
+        # Keep discovered PR tags out of the classifier tags inherited by later turns.
+        exported = dict(state)
+        del exported["github_pull_request"]
+        exported["tags"] = {**state["tags"], **pull_request}
+        exported["tag_sources"] = {**state.get("tag_sources", {}), **dict.fromkeys(pull_request, "github")}
+        encoded = json.dumps(exported, sort_keys=True)
     attrs = {"revision": revision + 1, "state": encoded}
     if key[0] == "codex":
         events = db.execute(
@@ -1367,6 +1423,9 @@ def handle(db, name, payload, *, buffered_at=None):
         facts, identity = git_observation(db, payload.get("cwd"), salt, observe=observe)
         if not observe:
             facts = None
+    pull_request = {}
+    if event == "Stop" and facts:
+        pull_request = github_pull_request(facts.get("repository"), facts.get("branch"), facts.get("head"))
     if turn and event == "UserPromptSubmit":
         classifier = Path(os.environ.get("VANTAGE_CLASSIFIER_FILE", Path(home) / "vantage/classifier.md")).expanduser()
         context = attribution_context(facts, payload.get("cwd"), classifier, salt)
@@ -1385,6 +1444,8 @@ def handle(db, name, payload, *, buffered_at=None):
             db.execute("INSERT OR REPLACE INTO cli_versions VALUES (?,?,?)", (name, session, version))
         if turn:
             changes = {"first_seen_ns": now, "first_source": event}
+            if pull_request:
+                changes["github_pull_request"] = pull_request
             if model:
                 db.execute("INSERT OR IGNORE INTO turn_models VALUES (?,?,?,?)", (*key, model))
                 changes["models"] = [r[0] for r in db.execute(

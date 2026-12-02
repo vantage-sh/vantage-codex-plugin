@@ -97,6 +97,11 @@ ref, and Git configuration are unchanged. Codex turn attribution includes
 the running plugin version and, when observed at session start or resume,
 the configured Vantage hook events as a sorted JSON string.
 
+At turn end, the hook uses the local GitHub CLI (`gh`), when available, to
+look up a pull request for the branch on its GitHub origin. A clear match adds
+the PR ID, provider, and opening time to the turn snapshot. The snapshot still
+exports when the lookup fails or returns multiple matches.
+
 On macOS and Linux, the model-request hook queues its input in private files under
 `${CODEX_HOME:-~/.codex}/vantage/model-requests`. The turn-end hook reads those
 files in a batch and removes them after committing the evidence to SQLite.

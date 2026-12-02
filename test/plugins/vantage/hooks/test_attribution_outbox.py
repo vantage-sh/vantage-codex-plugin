@@ -84,6 +84,40 @@ class HookTest(unittest.TestCase):
         self.tag("next", "--replace")
         self.assertIn("Current attribution: {}", self.submit("third"))
 
+    def test_stop_exports_github_pr_without_inheriting_it(self):
+        self.submit("first")
+        self.tag("first", "--replace", "purpose=development")
+        facts = {"worktree": "work", "branch": "feature", "head": "abc", "repository": "github.com/Example/Core"}
+        pull = {"number": 42, "state": "closed", "head_sha": "abc", "created_at": "2026-12-01T12:00:00Z"}
+        payload = {"session_id": "s", "turn_id": "first", "hook_event_name": "Stop", "cli_version": "test"}
+        with patch.object(store, "git_observation", return_value=(facts, None)), patch.object(
+            store.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps([pull]))
+        ) as gh:
+            handle(self.db, "codex", payload)
+            handle(self.db, "codex", {**payload, "hook_event_name": "SessionEnd"})
+        gh.assert_called_once()
+        self.assertIn("head=example:feature", gh.call_args.args[0])
+        state = json.loads(self.payloads()[-1]["state"])
+        self.assertEqual(state["tags"], {
+            "purpose": "development", "pull_request_id": "example/core#42",
+            "pull_request_provider": "github", "pull_request_opened_at": "2026-12-01T12:00:00Z",
+        })
+        self.assertEqual(state["tag_sources"]["pull_request_id"], "github")
+        self.assertNotIn("pull_request_id", self.submit("next"))
+        self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {"purpose": "development"})
+
+    def test_github_lookup_ignores_ambiguous_and_unavailable_results(self):
+        pull = {"number": 42, "state": "open", "created_at": "2026-12-01T12:00:00Z"}
+        for result in [
+            subprocess.CompletedProcess([], 0, json.dumps([pull, {**pull, "number": 43}])),
+            subprocess.CompletedProcess([], 0, json.dumps([{**pull, "state": "closed", "head_sha": "old"}])),
+            subprocess.CompletedProcess([], 1, ""),
+            subprocess.TimeoutExpired("gh", 2),
+            FileNotFoundError(),
+        ]:
+            with self.subTest(result=result), patch.object(store.subprocess, "run", side_effect=[result]):
+                self.assertEqual(store.github_pull_request("github.com/example/core", "feature", "abc"), {})
+
     def test_context_changes_and_unclassified_turns_require_classification(self):
         classifier = self.root / "classifier.md"
         classifier.write_text("v1")
