@@ -110,7 +110,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(state["tag_sources"]["pull_request_title"], "github")
         self.assertNotIn("pull_request_url", self.submit("next"))
         state = json.loads(self.payloads()[-1]["state"])
-        self.assertEqual(state["tags"], {"hooks_ran": "true", "purpose": "development"})
+        self.assertEqual(state["tags"], {"hooks_ran": "true", "classifier_ran": "true", "purpose": "development"})
 
     def test_classifier_pr_tags_take_precedence_over_github(self):
         github_tags = {
@@ -164,17 +164,21 @@ class HookTest(unittest.TestCase):
         self.assertIn("Current attribution", context)
         self.assertIn("without reading the classifier or calling the tool", context)
         state = json.loads(self.payloads()[-1]["state"])
-        self.assertEqual(state["tags"], {"hooks_ran": "true", "pr": "10", "purpose": "development"})
-        self.assertEqual(state["tag_sources"], {"hooks_ran": "plugin", "pr": "explicit", "purpose": "inferred"})
+        self.assertEqual(state["tags"], {
+            "hooks_ran": "true", "classifier_ran": "true", "pr": "10", "purpose": "development",
+        })
+        self.assertEqual(state["tag_sources"], {
+            "hooks_ran": "plugin", "classifier_ran": "plugin", "pr": "explicit", "purpose": "inferred",
+        })
         self.tag("next", "--replace", "purpose=research")
         self.assertIn('"purpose": "research"', self.submit("next"))
         self.assertEqual(json.loads(self.payloads()[-1]["state"])["tags"], {
-            "hooks_ran": "true", "purpose": "research",
+            "hooks_ran": "true", "classifier_ran": "true", "purpose": "research",
         })
         self.tag("next", "--replace")
         self.assertIn("Current attribution: {}", self.submit("third"))
 
-    def test_classifier_signal_records_empty_saves_without_inheriting_or_accepting_user_values(self):
+    def test_classifier_signal_records_empty_saves_and_reuse_but_rejects_user_values(self):
         self.submit("first")
         self.tag("first", "--set", "classifier_ran=true", "--set", "hooks_ran=false")
         state = json.loads(self.payloads()[-1]["state"])
@@ -188,10 +192,12 @@ class HookTest(unittest.TestCase):
         self.assertEqual(state["tags"], {"hooks_ran": "true", "classifier_ran": "true"})
         self.assertEqual(state["tag_sources"], {"hooks_ran": "plugin", "classifier_ran": "plugin"})
 
-        self.assertIn("Current attribution: {}", self.submit("next"))
-        inherited = json.loads(self.payloads()[-1]["state"])
-        self.assertEqual(inherited["tags"], {"hooks_ran": "true"})
-        self.assertNotIn("classifier_ran", inherited)
+        for turn in ("next", "third"):
+            self.assertIn("Current attribution: {}", self.submit(turn))
+            inherited = json.loads(self.payloads()[-1]["state"])
+            self.assertIs(inherited["classifier_ran"], True)
+            self.assertEqual(inherited["tags"], {"hooks_ran": "true", "classifier_ran": "true"})
+            self.assertEqual(inherited["tag_sources"]["classifier_ran"], "plugin")
 
     def test_context_changes_and_unclassified_turns_require_classification(self):
         classifier = self.root / "classifier.md"
@@ -210,6 +216,8 @@ class HookTest(unittest.TestCase):
                 turn = str(i)
                 context = self.submit(turn, **options)
                 self.assertEqual("Current attribution" in context, reuse)
+                state = json.loads(self.payloads()[-1]["state"])
+                self.assertEqual("classifier_ran" in state["tags"], reuse)
                 self.assertIn("Handle routine attribution silently", context)
                 self.assertIn("Never include prompts, summaries, source code, tool output, credentials", context)
                 self.assertIn("vantage_local.set_turn_attribution", context)
