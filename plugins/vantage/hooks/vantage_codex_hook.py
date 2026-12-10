@@ -1334,7 +1334,7 @@ def prompt_attribution(db, key, context, changes):
     elif context and previous and previous[0] == context and previous[1]:
         state = json.loads(previous[2])
         inherited = state["tags"]
-        changes.update(tags=inherited, tag_sources=state.get("tag_sources", {}))
+        changes.update(tags=inherited, tag_sources=state.get("tag_sources", {}), classifier_ran=True)
     db.execute("INSERT INTO prompt_contexts VALUES (?,?,?,?,?)", (*key, context, inherited is not None))
     return inherited
 
