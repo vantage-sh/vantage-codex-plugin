@@ -77,8 +77,8 @@ contains exactly one distinct ticket ID, such as `VAN-1234`. The branch ticket
 fills the `ticket_id` tag when the classifier leaves it unset.
 
 An observed turn hook adds the Tokenomics tag `hooks_ran=true`. A successful
-classifier save for the same turn adds `classifier_ran=true`, even if the
-classifier saves no tags. Inherited tags leave the classifier signal unset.
+classifier save or reuse of the previous turn’s classification adds
+`classifier_ran=true`, including when the classification has no tags.
 Recovery from a rollout file alone leaves the hook signal unset. The turn
 snapshot also carries the observed signals as diagnostic booleans.
 
