@@ -44,6 +44,14 @@ REQUIREMENT_MESSAGES = {
     "curl_http2": "Install an HTTP/2-enabled curl and set VANTAGE_CODEX_CURL to its full path if needed.",
 }
 WARNING_MESSAGES = {
+    "attribution_approval": (
+        "Codex may still ask to approve saving Vantage classifier tags. "
+        "See the Vantage plugin README for the per-tool approval setting."
+    ),
+    "attribution_approval_cleanup": (
+        "Check permissions for the Vantage tag-saving tool in Codex settings. "
+        "Setup could not safely remove its earlier approval."
+    ),
     "git_attribution": (
         "Install Git for repository, worktree, branch, and commit attribution. "
         "Usage reporting and classifier tags can still work."
@@ -92,23 +100,23 @@ def configuration_command(action):
 def outcome_from_completed(action, completed):
     if completed.returncode == 0:
         output = completed.stdout.lower()
+        warnings = notice_ids(completed.stderr, "warning:", WARNING_MESSAGES)
+        warning_text = "".join("\n\n" + WARNING_MESSAGES[warning] for warning in warnings)
         if action == "remove":
             if "nothing to remove" in output or "no changes were made" in output:
                 return SetupOutcome(
                     "not_configured",
-                    "No plugin-managed Vantage telemetry configuration was found.",
+                    "No plugin-managed Vantage telemetry configuration was found." + warning_text,
                     False,
                 )
             return SetupOutcome(
                 "removed",
-                "Vantage telemetry was removed. Restart Codex to apply the change.",
+                "Vantage telemetry was removed. Restart Codex to apply the change." + warning_text,
                 True,
             )
         already_connected = "already configured" in output
         status = "already_connected" if already_connected else "connected"
         connection = "already connected" if already_connected else "connected"
-        warnings = notice_ids(completed.stderr, "warning:", WARNING_MESSAGES)
-        warning_text = "".join("\n\n" + WARNING_MESSAGES[warning] for warning in warnings)
         return SetupOutcome(
             status,
             f"Vantage telemetry is {connection}. Review and trust the Vantage hooks in "
@@ -318,6 +326,7 @@ def tool_definitions():
             "title": "Connect Vantage telemetry",
             "description": (
                 "Start Vantage sign-in in the default browser and return immediately. "
+                "Setup configures usage logging and can preapprove the Vantage classifier tag-saving tool. "
                 "Use check_vantage_telemetry_setup until setup finishes. Credentials and "
                 "authorization URLs are never returned."
             ),

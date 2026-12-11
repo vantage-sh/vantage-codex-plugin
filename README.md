@@ -96,10 +96,19 @@ a branch preserve the classification. Detached checkouts use the commit, and
 outside Git the hook uses the working directory. A task change in the same
 checkout can override inherited tags with the plugin’s `set_turn_attribution` MCP tool.
 An unchanged follow-up requires no classifier read or tool call from the agent.
-The tool writes through the same launcher that handles hook events. Codex can
-ask for approval for this write. For unattended runs, authorize `vantage_local.set_turn_attribution`
-in the host's tool approval settings before starting the session. When the host
-blocks the tool, new classifier tags cannot be saved.
+The tool writes through the same launcher that handles hook events. On Python
+3.11 and later, setup can preapprove this specific tool for the installed
+Vantage plugin. Existing tool or server approval settings take precedence.
+Disconnecting Vantage removes the approval that setup added.
+
+If setup reports that a manual approval is needed, add the following rule to
+your Codex `config.toml`. Use the full `plugin@marketplace` ID for your
+installation, then restart Codex.
+
+```toml
+[plugins."vantage@vantage-codex-plugin".mcp_servers.vantage_local.tools.set_turn_attribution]
+approval_mode = "approve"
+```
 
 The hook checks for Git changes at prompt, turn, and session
 boundaries. It reuses local observations while the worktree's HEAD, current
