@@ -23,6 +23,11 @@ import urllib.request
 import webbrowser
 from functools import lru_cache
 
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
 
 BEGIN = "# BEGIN Vantage telemetry (managed by the Vantage plugin; rerun setup to change it)"
 END = "# END Vantage telemetry"
@@ -46,6 +51,8 @@ MANAGED_KEYS = (
     "log_guardian_assessments",
     "tool_result",
 )
+ATTRIBUTION_APPROVAL = 'approval_mode = "approve" # Managed by Vantage telemetry setup'
+ATTRIBUTION_TABLE_SUFFIX = ".mcp_servers.vantage_local.tools.set_turn_attribution"
 TABLE = re.compile(r"^\s*\[")
 OTEL_TABLE = re.compile(r"^\s*\[\s*otel\s*\]\s*(?:#.*)?$")
 OTEL_CONFIG = re.compile(r"^\s*(?:\[+\s*otel(?:\.|\s*\])|otel(?:\.|\s*=))")
@@ -81,6 +88,14 @@ REQUIREMENT_MESSAGES = {
     "curl_http2": "Install an HTTP/2-enabled curl and set VANTAGE_CODEX_CURL to its full path if needed.",
 }
 WARNING_MESSAGES = {
+    "attribution_approval": (
+        "Codex may still ask to approve saving Vantage classifier tags. "
+        "See the Vantage plugin README for the per-tool approval setting."
+    ),
+    "attribution_approval_cleanup": (
+        "Check permissions for the Vantage tag-saving tool in Codex settings. "
+        "Setup could not safely remove its earlier approval."
+    ),
     "git_attribution": (
         "Install Git for repository, worktree, branch, and commit attribution. "
         "Usage reporting and classifier tags can still work."
@@ -665,6 +680,83 @@ def verify_ingest_token(token):
             raise ValueError("Vantage could not be reached to verify the new ingest credential.") from error
 
 
+def attribution_plugin_id():
+    cache = codex_home_path().resolve() / "plugins" / "cache"
+    try:
+        marketplace, name, _version = PLUGIN_ROOT.relative_to(cache).parts
+    except ValueError:
+        return None
+    if name == "vantage" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", marketplace):
+        return f"{name}@{marketplace}"
+    return None
+
+
+def add_attribution_approval(lines):
+    plugin_id = attribution_plugin_id()
+    if plugin_id is not None and tomllib is not None:
+        header = f'[plugins."{plugin_id}"{ATTRIBUTION_TABLE_SUFFIX}]'
+        try:
+            config = tomllib.loads("\n".join(lines))
+            plugin = config.get("plugins", {}).get(plugin_id, {})
+            server = plugin.get("mcp_servers", {}).get("vantage_local", {})
+            tool = server.get("tools", {}).get("set_turn_attribution", {})
+            if ("approval_mode" in tool or "default_tools_approval_mode" in server
+                    or plugin.get("enabled") is False or server.get("enabled") is False):
+                return lines
+            updated = lines.copy()
+            index = next((i for i, line in enumerate(lines) if line.strip() == header), None)
+            if index is None:
+                updated.extend(("", header, ATTRIBUTION_APPROVAL))
+            else:
+                updated.insert(index + 1, ATTRIBUTION_APPROVAL)
+            plugin = config.setdefault("plugins", {}).setdefault(plugin_id, {})
+            server = plugin.setdefault("mcp_servers", {}).setdefault("vantage_local", {})
+            tool = server.setdefault("tools", {}).setdefault("set_turn_attribution", {})
+            tool["approval_mode"] = "approve"
+            if tomllib.loads("\n".join(updated)) == config:
+                return updated
+        except (ValueError, AttributeError, KeyError, TypeError):
+            pass
+
+    print("warning:attribution_approval " + WARNING_MESSAGES["attribution_approval"], file=sys.stderr)
+    return lines
+
+
+def remove_attribution_approval(lines):
+    header = re.compile(
+        r'\[plugins\."(vantage@[A-Za-z0-9][A-Za-z0-9._-]*)"'
+        + re.escape(ATTRIBUTION_TABLE_SUFFIX)
+        + r'\]'
+    )
+    kept = []
+    plugin_table = None
+    removed = set()
+    for line in lines:
+        stripped = line.strip()
+        if TABLE.match(line):
+            plugin_table = header.fullmatch(stripped)
+        if plugin_table and stripped == ATTRIBUTION_APPROVAL:
+            removed.add(plugin_table[1])
+        else:
+            kept.append(line)
+    if not removed:
+        return lines
+
+    if tomllib is not None:
+        try:
+            config = tomllib.loads("\n".join(lines))
+            for plugin_id in removed:
+                server = config["plugins"][plugin_id]["mcp_servers"]["vantage_local"]
+                del server["tools"]["set_turn_attribution"]["approval_mode"]
+            if tomllib.loads("\n".join(kept)) == config:
+                return kept
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    print("warning:attribution_approval_cleanup " + WARNING_MESSAGES["attribution_approval_cleanup"], file=sys.stderr)
+    return lines
+
+
 def write_config(path, lines):
     content = ("\n".join(lines).rstrip("\n") + "\n").encode("utf-8")
     write_file(path, content)
@@ -710,6 +802,9 @@ def main():
         return 1
 
     if args.remove:
+        without_approval = remove_attribution_approval(lines)
+        approval_removed = without_approval != lines
+        lines = without_approval
         try:
             removed_hooks = remove_user_hooks()
             (classifier_directory() / "connection.json").unlink(missing_ok=True)
@@ -718,6 +813,10 @@ def main():
             print("Could not remove Vantage files safely: %s" % error, file=sys.stderr)
             return 5
         if not configured:
+            if approval_removed:
+                write_config(path, lines)
+                print("Removed the Vantage tool approval. Restart Codex to apply.")
+                return 0
             if existing_vantage_token:
                 if removed_hooks or removed_classifier:
                     print("Removed Vantage hooks and classifier files.")
@@ -748,6 +847,10 @@ def main():
         if not install_user_hooks_or_report():
             return 5
         save_connection(managed_token)
+        original_lines = original.splitlines()
+        approved_lines = add_attribution_approval(original_lines)
+        if approved_lines != original_lines:
+            write_config(path, approved_lines)
         print("Vantage telemetry is already configured in %s." % path)
         print_next_steps()
         return 0
@@ -783,7 +886,7 @@ def main():
             lines += ([""] if lines else []) + ["[otel]"] + block
         else:
             lines[otel_header + 1 : otel_header + 1] = block
-        write_config(path, lines)
+        write_config(path, add_attribution_approval(lines))
         if not install_user_hooks_or_report():
             return 5
         print("Refreshed Vantage telemetry in %s." % path)
@@ -819,7 +922,7 @@ def main():
         lines += ([""] if lines else []) + ["[otel]"] + block
     else:
         lines[otel_header + 1 : otel_header + 1] = block
-    write_config(path, lines)
+    write_config(path, add_attribution_approval(lines))
     if not install_user_hooks_or_report():
         return 5
     print("Configured Vantage telemetry in %s." % path)

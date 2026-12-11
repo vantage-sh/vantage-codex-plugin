@@ -112,6 +112,58 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
             self.assertFalse(connection.exists())
             self.assertNotIn("exporter =", (root / "config.toml").read_text())
 
+    @unittest.skipIf(MODULE.tomllib is None, "TOML parsing is available on Python 3.11+")
+    def test_setup_adds_only_one_managed_attribution_approval_and_removes_it(self):
+        with tempfile.TemporaryDirectory() as codex_home, \
+                mock.patch.dict(os.environ, CODEX_HOME=codex_home), \
+                mock.patch.object(sys, "argv", ["setup"]), \
+                mock.patch.object(MODULE, "browser_sign_in", return_value=("verifier", 1)), \
+                mock.patch.object(MODULE, "wait_for_setup_credentials", return_value=self.setup_credentials()), \
+                mock.patch.object(MODULE, "verify_ingest_token"):
+            root = pathlib.Path(codex_home).resolve()
+            plugin = root / "plugins/cache/example-marketplace/vantage/1.0.0"
+            config = root / "config.toml"
+            config.write_text(
+                '[plugins."vantage@example-marketplace"]\nenabled = true\n'
+                '[mcp_servers.other]\ncommand = "example"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(MODULE, "PLUGIN_ROOT", plugin):
+                self.assertEqual(0, MODULE.main())
+                initial = config.read_text()
+                data = MODULE.tomllib.loads(initial)
+                tools = data["plugins"]["vantage@example-marketplace"]["mcp_servers"]["vantage_local"]["tools"]
+                self.assertEqual({"set_turn_attribution": {"approval_mode": "approve"}}, tools)
+                self.assertEqual({"other": {"command": "example"}}, data["mcp_servers"])
+                self.assertEqual(0, MODULE.main())
+                self.assertEqual(initial, config.read_text())
+                with mock.patch.object(sys, "argv", ["setup", "--remove"]):
+                    self.assertEqual(0, MODULE.main())
+            self.assertNotIn(MODULE.ATTRIBUTION_APPROVAL, config.read_text())
+            self.assertIn('command = "example"', config.read_text())
+
+    @unittest.skipIf(MODULE.tomllib is None, "TOML parsing is available on Python 3.11+")
+    def test_existing_tool_and_server_approval_choices_are_preserved(self):
+        plugin_id = "vantage@example-marketplace"
+        section = f'[plugins."{plugin_id}".mcp_servers.vantage_local'
+        settings = (
+            [section + ".tools.set_turn_attribution]", 'approval_mode = "prompt"'],
+            [section + "]", 'default_tools_approval_mode = "writes"'],
+        )
+        with mock.patch.object(MODULE, "attribution_plugin_id", return_value=plugin_id):
+            for lines in settings:
+                with self.subTest(lines=lines):
+                    self.assertEqual(lines, MODULE.add_attribution_approval(lines))
+                    self.assertEqual(lines, MODULE.remove_attribution_approval(lines))
+
+    def test_setup_leaves_approval_for_manual_configuration_without_toml_support(self):
+        with mock.patch.object(MODULE, "tomllib", None), \
+                mock.patch.object(MODULE, "attribution_plugin_id", return_value="vantage@example-marketplace"), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            lines = ['model = "example"']
+            self.assertEqual(lines, MODULE.add_attribution_approval(lines))
+        self.assertIn("warning:attribution_approval", stderr.getvalue())
+
     def setup_payload(self, ingest_token="secret-token"):
         return {
             "plaintext_token": ingest_token,
@@ -302,7 +354,7 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
         self.assertEqual(0, status)
         self.assertIn("already configured", stdout)
         self.assertIn("Next steps:", stdout)
-        self.assertEqual("", stderr)
+        self.assertIn("warning:attribution_approval", stderr)
         self.assertEqual(config, result)
         browser_sign_in.assert_not_called()
 
@@ -331,7 +383,7 @@ class ConfigureVantageTelemetryTest(unittest.TestCase):
             status, _, stderr, result = self.run_main(config, configured_assets=True)
 
         self.assertEqual(0, status)
-        self.assertEqual("", stderr)
+        self.assertIn("warning:attribution_approval", stderr)
         browser_sign_in.assert_called_once()
         verify.assert_called_once_with("new-token")
         save_connection.assert_called_once_with("new-token")
@@ -379,7 +431,7 @@ trace_exporter = "none"
         self.assertEqual(0, status)
         self.assertIn("Refreshed Vantage telemetry", stdout)
         self.assertIn("Next steps:", stdout)
-        self.assertEqual("", stderr)
+        self.assertIn("warning:attribution_approval", stderr)
         self.assertIn('authorization = "Bearer new-token"', result)
         self.assertNotIn("existing-token", result)
         self.assertIn("# BEGIN Vantage telemetry", result)
@@ -408,7 +460,7 @@ trace_exporter = "none"
         self.assertEqual(0, status)
         self.assertIn("Configured Vantage telemetry", stdout)
         self.assertIn("Next steps:", stdout)
-        self.assertEqual("", stderr)
+        self.assertIn("warning:attribution_approval", stderr)
         self.assertIn("[otel]", result)
         self.assertIn('authorization = "Bearer new-token"', result)
 
