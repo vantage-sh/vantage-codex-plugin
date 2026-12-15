@@ -30,7 +30,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -409,7 +409,15 @@ except (OSError, ValueError, TypeError, KeyError):
     PLUGIN_VERSION = "unknown"
 if not isinstance(PLUGIN_VERSION, str) or not PLUGIN_VERSION:
     PLUGIN_VERSION = "unknown"
-USER_AGENT = f"vantage-codex-plugin/{PLUGIN_VERSION}"
+SERVICE_NAME = "vantage-codex-plugin"
+USER_AGENT = f"{SERVICE_NAME}/{PLUGIN_VERSION}"
+DIAGNOSTIC_COMPONENTS = {
+    "classifier_fetch_failed": "configuration",
+    "local_state_error": "attribution",
+    "ingest_rejected": "attribution_sender",
+    "ingest_unavailable": "attribution_sender",
+}
+DIAGNOSTIC_INTERVAL = 3600
 DEFAULT_CLASSIFIER_ENDPOINT = "https://api.vantage.sh/plugins/classifier"
 STAGING_CLASSIFIER_ENDPOINT = "https://api.staging.vantage.sh/plugins/classifier"
 MAX_CLASSIFIER_BYTES = 64 * 1024
@@ -552,6 +560,7 @@ def refresh_classifier(env, stderr=sys.stderr, *, db=None):
         try:
             response = opener.open(request, timeout=CLASSIFIER_TIMEOUT)
         except urllib.error.HTTPError as error:
+            error.close()
             if error.code == 304:
                 return cached
             raise
@@ -569,7 +578,9 @@ def refresh_classifier(env, stderr=sys.stderr, *, db=None):
             if new_etag:
                 write_private_file(classifier_etag_path(env), new_etag.encode("utf-8"))
         return True
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError, urllib.error.URLError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        report_error("classifier_fetch_failed", hook="SessionStart",
+                     http_status=error.code if isinstance(error, urllib.error.HTTPError) else None)
         reason = error.reason if isinstance(error, urllib.error.URLError) else error
         if db is not None and isinstance(reason, ssl.SSLError):
             name = "classifier_cert_error" if isinstance(reason, ssl.SSLCertVerificationError) else "classifier_tls_error"
@@ -618,6 +629,84 @@ def load_connection():
     binding = hashlib.sha256((ENDPOINT + "\0" + TOKEN).encode()).hexdigest()
     STATE = CONNECTION.parent / "outbox" / binding
     OPT_IN = connection["since_ns"]
+
+
+def claim_diagnostic(key, now):
+    # Independent of the attribution DB so we can report failures opening it.
+    path = CONNECTION.parent / "diagnostics.sqlite3"
+    if path.is_symlink():
+        return False
+    with closing(sqlite3.connect(path, timeout=0.05, isolation_level=None)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS throttles (key TEXT PRIMARY KEY, last_sent REAL NOT NULL)")
+        claim = db.execute(
+            "INSERT INTO throttles VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET last_sent=excluded.last_sent "
+            "WHERE throttles.last_sent <= ?", (key, now, now - DIAGNOSTIC_INTERVAL),
+        )
+        return claim.rowcount == 1
+
+
+def report_error(code, *, hook=None, http_status=None):
+    """Schedule a single best-effort attempt. Never pass hook input or exception text to the worker."""
+    if not TOKEN or not STATE or code not in DIAGNOSTIC_COMPONENTS:
+        return
+    args = ["diagnostic", code]
+    if hook in AGENTS["codex"].events:
+        args.extend(["--hook", hook])
+    if type(http_status) is int and 100 <= http_status <= 599:
+        args.extend(["--http-status", str(http_status)])
+    try:
+        if claim_diagnostic(":".join([STATE.name, *args]), time.time()):
+            start_background(*args)
+    except (OSError, sqlite3.Error, subprocess.SubprocessError):
+        pass
+
+
+def diagnostic_payload(code, hook, http_status):
+    def attributes(fields):
+        result = []
+        for key, value in fields.items():
+            kind = "intValue" if type(value) is int else "stringValue"
+            result.append({"key": key, "value": {kind: str(value)}})
+        return result
+
+    resource = {
+        "service.name": SERVICE_NAME,
+        "service.version": PLUGIN_VERSION,
+        "process.runtime.name": "python",
+        "process.runtime.version": platform.python_version(),
+        "os.type": platform.system().lower(),
+    }
+    fields = {"event.name": "plugin.error", "error.type": code, "vantage.component": DIAGNOSTIC_COMPONENTS[code]}
+    if hook:
+        fields["vantage.hook"] = hook
+    if http_status is not None:
+        fields["http.response.status_code"] = http_status
+    record = {
+        "timeUnixNano": str(time.time_ns()),
+        "severityNumber": 17,
+        "severityText": "ERROR",
+        "attributes": attributes(fields),
+    }
+    return json.dumps({"resourceLogs": [{
+        "resource": {"attributes": attributes(resource)},
+        "scopeLogs": [{"scope": {"name": SERVICE_NAME}, "logRecords": [record]}],
+    }]}, separators=(",", ":")).encode()
+
+
+def send_diagnostic(code, hook, http_status):
+    # Use the validated ingest connection even when the classifier uses a separate token.
+    endpoint = urlsplit(ENDPOINT)._replace(path="/v1/diagnostics/logs", query="", fragment="").geturl()
+    try:
+        request = urllib.request.Request(
+            endpoint, data=diagnostic_payload(code, hook, http_status),
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "User-Agent": USER_AGENT},
+        )
+        with urllib.request.build_opener(NoRedirectHandler).open(request, timeout=2) as response:
+            response.read(256)
+    except urllib.error.HTTPError as error:
+        error.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
 
 
 def connect():
@@ -1062,6 +1151,15 @@ def encode_logs(service, records):
     return message(1, message(1, resource) + message(2, scope_logs))
 
 
+class ExportFailure(RuntimeError):
+    def __init__(self, message, *, http_status=None, rejected=False):
+        super().__init__(message)
+        self.http_status = http_status
+        self.rejected = rejected or (
+            http_status is not None and 400 <= http_status < 500 and http_status not in (408, 429)
+        )
+
+
 def require_ack(headers, frame):
     # gRPC can return an HTTP 200 for a failed RPC. Also require the final
     # grpc-status and an empty ExportLogsServiceResponse (possibly containing
@@ -1079,7 +1177,9 @@ def require_ack(headers, frame):
         or not re.fullmatch(rb"http/2 200\s*", fields[0])
         or statuses != [b"0"]
     ):
-        raise RuntimeError("collector did not acknowledge the gRPC export")
+        # InvalidArgument, PermissionDenied and Unauthenticated are explicit rejections.
+        raise ExportFailure("collector did not acknowledge the gRPC export",
+                            rejected=statuses in ([b"3"], [b"7"], [b"16"]))
     if frame not in (b"\x00\x00\x00\x00\x00", b"\x00\x00\x00\x00\x02\x0a\x00"):
         raise RuntimeError(
             "collector returned a partial or unrecognized response; batch retained"
@@ -1109,7 +1209,8 @@ def export(service, records, *, token=None, endpoint=None):
                     raise RuntimeError("collector returned a partial or unrecognized response; batch retained")
         except urllib.error.HTTPError as error:
             error.close()
-            raise RuntimeError(f"collector returned HTTP {error.code}; batch retained") from error
+            raise ExportFailure(f"collector returned HTTP {error.code}; batch retained",
+                                http_status=error.code) from error
         except http.client.HTTPException as error:
             raise RuntimeError("incomplete HTTP export response; batch retained") from error
         return
@@ -1142,14 +1243,22 @@ def export(service, records, *, token=None, endpoint=None):
             "@request.bin",
             url,
         ]
-        reply = subprocess.run(
-            args,
-            cwd=directory,
-            input=auth,
-            stdout=subprocess.PIPE,
-            check=True,
-            timeout=7,
-        )
+        try:
+            reply = subprocess.run(
+                args,
+                cwd=directory,
+                input=auth,
+                stdout=subprocess.PIPE,
+                check=True,
+                timeout=7,
+            )
+        except subprocess.CalledProcessError as error:
+            # curl --fail exits with 22 on HTTP errors, before require_ack sees the headers.
+            if error.returncode == 22 and (directory / "headers.bin").is_file():
+                statuses = re.findall(rb"^HTTP/\S+ ([45]\d\d)\b", (directory / "headers.bin").read_bytes(), re.M)
+                if statuses:
+                    raise ExportFailure("collector returned an HTTP error", http_status=int(statuses[-1])) from error
+            raise
         require_ack((directory / "headers.bin").read_bytes(), reply.stdout)
 
 
@@ -1190,10 +1299,13 @@ def send_batch_if_due(db):
         return
     try:
         drain(db, single=True)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         delay = min(300, 5 * 2 ** min(failures, 6) * random.uniform(0.8, 1.2))
         db.execute("UPDATE sender SET failures=failures+1,retry_at=? WHERE id=1",
                    (time.time() + delay,))
+        rejected = isinstance(error, ExportFailure) and error.rejected
+        report_error("ingest_rejected" if rejected else "ingest_unavailable",
+                     http_status=error.http_status if isinstance(error, ExportFailure) else None)
 
 
 def try_lock(lock):
@@ -1270,12 +1382,16 @@ def launch(db, recover_files=False, *, foreground=False, force=False):
         if not try_lock(lock):
             return
         release_lock(lock)
+    start_background("send")
+
+
+def start_background(*args):
     detached = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
         if os.name == "nt" else {"start_new_session": True}
     )
     subprocess.Popen(
-        [sys.executable, "-I", str(Path(__file__).resolve()), "send", "--binding", STATE.name],
+        [sys.executable, "-I", str(Path(__file__).resolve()), *args, "--binding", STATE.name],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         **detached,
     )
@@ -1558,18 +1674,27 @@ def main():
         sub.add_parser(action).add_argument("--binding")
     sender = sub.add_parser("send")
     sender.add_argument("--binding", required=True)
+    diagnostic = sub.add_parser("diagnostic")
+    diagnostic.add_argument("--binding", required=True)
+    diagnostic.add_argument("code", choices=DIAGNOSTIC_COMPONENTS)
+    diagnostic.add_argument("--hook", choices=AGENTS["codex"].events)
+    diagnostic.add_argument("--http-status", type=int, choices=range(100, 600), metavar="STATUS")
     args = parser.parse_args(sys.argv[1:] or ["hook", "codex"])
     if getattr(args, "binding", None) and args.binding != STATE.name:
         return
+    if args.action == "diagnostic":
+        send_diagnostic(args.code, args.hook, args.http_status)
+        return
     if args.action == "hook":
         # Coding clients must be able to continue even if capture is unavailable.
+        event = None
         try:
-            db = connect()
-            try:
-                handle(db, args.agent, json.load(sys.stdin))
-            finally:
-                db.close()
+            payload = json.load(sys.stdin)
+            event = payload.get("hook_event_name")
+            with closing(connect()) as db:
+                handle(db, args.agent, payload)
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error, subprocess.SubprocessError) as err:
+            report_error("local_state_error", hook=event)
             print(f"Vantage hook skipped ({type(err).__name__})", file=sys.stderr)
         return
     db = connect()

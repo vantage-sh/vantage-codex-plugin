@@ -241,6 +241,40 @@ class HookTest(unittest.TestCase):
             with self.subTest(head=head, frame=frame), self.assertRaises(RuntimeError):
                 store.require_ack(head, frame)
 
+    def test_failed_exports_report_diagnostics_without_changing_retry_or_batch(self):
+        store.enqueue(self.db, store.REQUEST, ("codex", "s", "t"), {"status": "completed"})
+        initial = self.payloads()
+        for failure, code, status in [
+            (OSError("offline"), "ingest_unavailable", None),
+            (store.ExportFailure("busy", http_status=429), "ingest_unavailable", 429),
+            (store.ExportFailure("unauthorized", http_status=401), "ingest_rejected", 401),
+        ]:
+            self.db.execute("UPDATE sender SET retry_at=0")
+            with patch.object(store, "export", side_effect=failure), patch.object(store, "report_error") as report:
+                store.send_batch_if_due(self.db)
+                store.send_batch_if_due(self.db)
+                report.assert_called_once_with(code, http_status=status)
+                self.assertEqual(self.payloads(), initial)
+        self.assertEqual(self.db.execute("SELECT failures FROM sender").fetchone()[0], 3)
+
+    def test_grpc_rejection_and_curl_http_error_preserve_distinct_status_types(self):
+        with self.assertRaises(store.ExportFailure) as caught:
+            store.require_ack(b"HTTP/2 200\r\ngrpc-status: 16\r\n", b"")
+        self.assertTrue(caught.exception.rejected)
+        self.assertIsNone(caught.exception.http_status)
+
+        def failed_curl(args, *, cwd, **kwargs):
+            (cwd / "headers.bin").write_bytes(b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 503\r\n")
+            raise subprocess.CalledProcessError(22, args)
+
+        with patch.object(store, "os", wraps=os) as posix, patch.object(
+            store.subprocess, "run", side_effect=failed_curl
+        ), self.assertRaises(store.ExportFailure) as caught:
+            posix.name = "posix"
+            store.export("vantage-agent-hook", [])
+        self.assertFalse(caught.exception.rejected)
+        self.assertEqual(caught.exception.http_status, 503)
+
     def test_windows_http_export_retires_only_acknowledged_batches(self):
         requests = []
 

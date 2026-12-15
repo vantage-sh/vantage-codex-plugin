@@ -131,6 +131,31 @@ include the `rate_limits` object as a JSON string when the rollout contains a
 matching `token_count` entry or a single candidate with a rate-limit snapshot.
 Billing continues to use native usage.
 
+## Error diagnostics
+
+When connected, the plugin sends a best-effort OTLP JSON `plugin.error` log
+to `/v1/diagnostics/logs` on the configured ingest host. It uses the ingest
+credential, including when a separate classifier credential fails.
+
+| Error | Meaning |
+| --- | --- |
+| `classifier_fetch_failed` | The session-start refresh failed. Cached rules remain available. A 304 response is normal and produces no error. |
+| `local_state_error` | The hook could not finish processing a local event. |
+| `ingest_rejected` | The attribution sender received an explicit rejection. |
+| `ingest_unavailable` | The sender could not confirm delivery for another reason, such as a timeout or rate limit. |
+
+Each record includes the error code, component, time, severity, plugin and
+Python versions, and OS family. It can also include a known hook name and
+HTTP status. The payload excludes prompts, tags, session IDs, paths,
+credentials, and exception text.
+
+A detached worker makes one attempt with a two-second timeout. A separate
+SQLite file under `vantage/diagnostics.sqlite3` limits attempts to one per
+hour for each connection, error, hook, and HTTP status. Diagnostics never
+enter the attribution outbox. They can be lost if ingest is unreachable or
+rejects the credential. Use the turn signals above to measure classification
+coverage.
+
 ## Measuring the outbox
 
 On macOS and Linux, use the installed hook launcher to inspect queued
