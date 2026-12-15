@@ -131,6 +131,17 @@ include the `rate_limits` object as a JSON string when the rollout contains a
 matching `token_count` entry or a single candidate with a rate-limit snapshot.
 Billing continues to use native usage.
 
+For subagents, recovery sends one `vntg.event.turn_lineage` event per distinct
+child turn and root turn pair. Codex records the child as `thread_id` and
+`turn_id`, and the originating prompt as `session_id` and `root_turn_id`.
+The event carries the root session in `vntg.meta.parent_session_id`, even for
+nested agents. Missing IDs and same-session records produce no link.
+
+Rerun Vantage setup after upgrading to refresh the installed hooks. Recovery
+then checks recently modified rollouts once for links the old hooks skipped.
+Only records from the past seven days created after opt-in qualify for this
+backfill. It does not resend previously processed requests or turn snapshots.
+
 ## Measuring the outbox
 
 On macOS and Linux, use the installed hook launcher to inspect queued

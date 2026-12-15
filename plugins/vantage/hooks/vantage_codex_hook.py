@@ -398,6 +398,8 @@ def git_observation(db, cwd, salt, *, observe=True):
 
 REQUEST = "vantage.request_correlation"
 TURN = "vantage.turn_attribution"
+LINEAGE = "vntg.event.turn_lineage"
+LINEAGE_LOOKBACK_NS = 7 * 24 * 60 * 60 * 1_000_000_000
 TURN_EXECUTION_TAGS = ("hooks_ran", "classifier_ran")
 HOOK_EVENTS_ATTRIBUTE = "vantage.plugin.hook_events"
 HOME = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
@@ -660,6 +662,8 @@ def connect():
         INSERT OR IGNORE INTO sender(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS recovery_queue (session TEXT PRIMARY KEY, generation INTEGER);
         CREATE TABLE IF NOT EXISTS rollout_paths (session TEXT PRIMARY KEY, path TEXT);
+        CREATE TABLE IF NOT EXISTS lineage_offsets (session TEXT PRIMARY KEY, offset INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS lineage_receipts (event_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS model_request_receipts (name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS versions_at (agent TEXT, session TEXT, at_ns INTEGER, version TEXT,
             PRIMARY KEY(agent,session,at_ns));
@@ -902,9 +906,29 @@ def following_rate_limits(stream, offset, request):
     return fallback if status_lines == 1 else None
 
 
-def project(db, session, offset, line, stream):
+def record_lineage(db, key, payload, timestamp):
+    # Codex uses session_id for the root session and thread_id for the thread doing the work.
+    # A resumed child can serve another root turn. Preserve distinct edges, including conflicts.
+    root_session = identifier(payload.get("session_id"))
+    root_turn = identifier(payload.get("root_turn_id"))
+    if not root_session or not root_turn or root_session == key[1]:
+        return
+    identity = json.dumps([LINEAGE, *key, root_session, root_turn], separators=(",", ":"))
+    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+    if db.execute("INSERT OR IGNORE INTO lineage_receipts VALUES (?)", (event_id,)).rowcount:
+        enqueue(db, LINEAGE, key, {
+            "vntg.meta.source_provider": "codex",
+            "vntg.meta.source": "rollout",
+            "vntg.meta.parent_session_id": root_session,
+            "vntg.meta.root_turn_id": root_turn,
+        }, timestamp=timestamp, event_id=event_id)
+
+
+def project(db, session, offset, line, stream, *, lineage_since=None):
+    if lineage_since is not None and b'"token_usage_record"' not in line:
+        return
     entry = json.loads(line)
-    if entry.get("type") == "session_meta":
+    if entry.get("type") == "session_meta" and lineage_since is None:
         meta = entry.get("payload", {})
         version = identifier(meta.get("cli_version"))
         if version and meta.get("id") == session:
@@ -922,6 +946,12 @@ def project(db, session, offset, line, stream):
     key = ("codex", session, turn)
     ns = int(when.timestamp() * 1e9)
     if OPT_IN and ns < OPT_IN:
+        return
+    if lineage_since is not None and ns < lineage_since:
+        return
+    if isinstance(p.get("usage"), dict):
+        record_lineage(db, key, p, ns)
+    if lineage_since is not None:
         return
     response = identifier(p.get("response_id"))
     event_id = str(
@@ -951,6 +981,7 @@ def project(db, session, offset, line, stream):
 
 
 def recover(db, targets=None, *, after_chunk=None):
+    lineage_since = time.time_ns() - LINEAGE_LOOKBACK_NS
     sessions = db.execute("SELECT session,home,offset FROM sessions WHERE agent='codex'")
     by_home = {str(HOME): {}} if OPT_IN else {}
     for session, home, offset in sessions:
@@ -979,7 +1010,16 @@ def recover(db, targets=None, *, after_chunk=None):
             offset = offsets[session]
             try:
                 with path.open("rb") as stream:
-                    stream.seek(offset if path.stat().st_size >= offset else 0)
+                    metadata = path.stat()
+                    if metadata.st_size < offset:
+                        offset = 0
+                    # Older installs have already processed a prefix. Scan it for lineage only.
+                    # Both cursors and receipts commit with the outbox, including on upgrade.
+                    position = offset
+                    if offset and metadata.st_mtime_ns >= lineage_since:
+                        cursor = db.execute("SELECT offset FROM lineage_offsets WHERE session=?", (session,)).fetchone()
+                        position = min(offset, cursor[0] if cursor else 0)
+                    stream.seek(position)
                     while True:
                         lines = []
                         for _ in range(128):
@@ -994,7 +1034,8 @@ def recover(db, targets=None, *, after_chunk=None):
                         with write(db):
                             for start, line in lines:
                                 try:
-                                    project(db, session, start, line, stream)
+                                    project(db, session, start, line, stream,
+                                            lineage_since=lineage_since if start < offset else None)
                                 except (
                                     ValueError,
                                     KeyError,
@@ -1008,9 +1049,10 @@ def recover(db, targets=None, *, after_chunk=None):
                                     )
                             db.execute(
                                 "UPDATE sessions SET offset=? WHERE agent='codex' AND session=?",
-                                (stream.tell(), session),
+                                (max(offset, stream.tell()), session),
                             )
-                        offsets[session] = stream.tell()
+                            db.execute("INSERT OR REPLACE INTO lineage_offsets VALUES (?,?)", (session, stream.tell()))
+                        offsets[session] = max(offset, stream.tell())
                         if after_chunk:
                             after_chunk(db)
             except OSError:

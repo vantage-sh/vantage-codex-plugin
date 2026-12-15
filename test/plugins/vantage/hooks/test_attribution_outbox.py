@@ -842,6 +842,89 @@ class HookTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT failures FROM sender").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
 
+    def child_rollout(self):
+        session = str(uuid.uuid4())
+        self.db.execute(
+            "INSERT INTO sessions(agent,session,home) VALUES ('codex',?,?)", (session, str(self.root))
+        )
+        folder = self.root / "sessions"
+        folder.mkdir()
+        path = folder / f"rollout-{session}.jsonl"
+
+        def append(turn, root_turn, days_ago=0, **fields):
+            when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days_ago)
+            payload = {"thread_id": session, "turn_id": turn, "session_id": "root",
+                       "root_turn_id": root_turn, "usage": {"input_tokens": 4}, **fields}
+            row = {"type": "token_usage_record", "timestamp": when.isoformat(), "payload": payload}
+            with path.open("a") as stream:
+                stream.write(json.dumps(row) + "\n")
+
+        return session, path, append
+
+    def test_lineage_tracks_each_root_per_child_turn_across_delivery(self):
+        session, path, append = self.child_rollout()
+        append("a", "first")
+        append("a", "first")
+        append("b", "second")
+        append("b", "conflict")
+        append("c", "same", session_id=session)
+        append("d", None)
+        append("e", "bad id")
+        append("f", "inherited", thread_id="another")
+        append("g", "missing", session_id=None)
+        recover(self.db)
+        links = [e for e in self.payloads() if e["event.name"] == store.LINEAGE]
+        self.assertEqual([(e["turn.id"], e["vntg.meta.root_turn_id"]) for e in links],
+                         [("a", "first"), ("b", "second"), ("b", "conflict")])
+        self.assertEqual(len({e["event_id"] for e in links}), 3)
+        for link in links:
+            self.assertEqual(link["session.id"], session)
+            self.assertEqual(link["vntg.meta.source_provider"], "codex")
+            self.assertEqual(link["vntg.meta.source"], "rollout")
+            self.assertEqual(link["vntg.meta.parent_session_id"], "root")
+            self.assertNotIn("state", link)
+            self.assertNotIn("fp.input_tokens", link)
+        with patch.object(store, "export"):
+            drain(self.db)
+        append("a", "first")
+        recover(self.db)
+        self.assertEqual([e["event.name"] for e in self.payloads()], [store.REQUEST])
+
+    def test_lineage_upgrade_resumes_without_replaying_requests_or_rewinding_usage(self):
+        session, path, append = self.child_rollout()
+        append("expired", "old", days_ago=8)
+        append("a", "first")
+        with path.open("a") as stream:
+            stream.write("{}\n" * 126)
+        append("b", "second")
+        offset = path.stat().st_size
+        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (offset, session))
+        append("c", "new")
+
+        def interrupt(db):
+            raise RuntimeError("interrupted")
+
+        with self.assertRaises(RuntimeError):
+            recover(self.db, after_chunk=interrupt)
+        self.assertEqual(self.db.execute("SELECT offset FROM sessions").fetchone()[0], offset)
+        self.assertEqual([e["turn.id"] for e in self.payloads()], ["a"])
+        recover(self.db)
+        recover(self.db)
+        self.assertEqual([(e["event.name"], e["turn.id"]) for e in self.payloads()], [
+            (store.LINEAGE, "a"), (store.LINEAGE, "b"), (store.LINEAGE, "c"),
+            (store.TURN, "c"), (store.REQUEST, "c"),
+        ])
+        self.assertEqual(self.db.execute("SELECT offset FROM sessions").fetchone()[0], path.stat().st_size)
+
+    def test_lineage_upgrade_respects_opt_in(self):
+        session, path, append = self.child_rollout()
+        append("before", "first", days_ago=2)
+        append("after", "second")
+        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (path.stat().st_size, session))
+        with patch.object(store, "OPT_IN", time.time_ns() - 86400 * 10**9), patch.object(store, "HOME", self.root):
+            recover(self.db)
+        self.assertEqual([e["turn.id"] for e in self.payloads()], ["after"])
+
     def test_recovery_handles_partial_lines_parent_history_and_retries(self):
         session = str(uuid.uuid4())
         self.db.execute(
