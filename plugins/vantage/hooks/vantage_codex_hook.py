@@ -662,8 +662,7 @@ def connect():
         INSERT OR IGNORE INTO sender(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS recovery_queue (session TEXT PRIMARY KEY, generation INTEGER);
         CREATE TABLE IF NOT EXISTS rollout_paths (session TEXT PRIMARY KEY, path TEXT);
-        CREATE TABLE IF NOT EXISTS lineage_offsets (session TEXT PRIMARY KEY, offset INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS lineage_receipts (event_id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS lineage_receipts (event_id TEXT PRIMARY KEY, at_ns INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS model_request_receipts (name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS versions_at (agent TEXT, session TEXT, at_ns INTEGER, version TEXT,
             PRIMARY KEY(agent,session,at_ns));
@@ -673,6 +672,15 @@ def connect():
             # Another hook process may have migrated the table while we waited for the write lock.
             if not any(column[1] == "managed_hook_events" for column in db.execute("PRAGMA table_info(sessions)")):
                 db.execute("ALTER TABLE sessions ADD COLUMN managed_hook_events TEXT")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lineage_backfill'").fetchone():
+        with write(db):
+            # One-time upgrade: sessions processed by older hooks get a lineage-only rescan of
+            # their processed prefix. Rows are deleted as each scan finishes, so fresh installs
+            # and finished upgrades carry no per-session cursor.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lineage_backfill'").fetchone():
+                db.execute("CREATE TABLE lineage_backfill (session TEXT PRIMARY KEY, position INTEGER NOT NULL)")
+                db.execute("INSERT INTO lineage_backfill SELECT session, 0 FROM sessions "
+                           "WHERE agent='codex' AND offset>0")
     return db
 
 
@@ -915,7 +923,7 @@ def record_lineage(db, key, payload, timestamp):
         return
     identity = json.dumps([LINEAGE, *key, root_session, root_turn], separators=(",", ":"))
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
-    if db.execute("INSERT OR IGNORE INTO lineage_receipts VALUES (?)", (event_id,)).rowcount:
+    if db.execute("INSERT OR IGNORE INTO lineage_receipts VALUES (?,?)", (event_id, timestamp)).rowcount:
         enqueue(db, LINEAGE, key, {
             "vntg.meta.source_provider": "codex",
             "vntg.meta.source": "rollout",
@@ -947,11 +955,9 @@ def project(db, session, offset, line, stream, *, lineage_since=None):
     ns = int(when.timestamp() * 1e9)
     if OPT_IN and ns < OPT_IN:
         return
-    if lineage_since is not None and ns < lineage_since:
-        return
-    if isinstance(p.get("usage"), dict):
-        record_lineage(db, key, p, ns)
     if lineage_since is not None:
+        if ns >= lineage_since and isinstance(p.get("usage"), dict):
+            record_lineage(db, key, p, ns)
         return
     response = identifier(p.get("response_id"))
     event_id = str(
@@ -978,10 +984,16 @@ def project(db, session, offset, line, stream, *, lineage_since=None):
         timestamp=ns,
         event_id=event_id,
     )
+    # Link only after the request is accepted, so an invalid line never emits a lineage edge.
+    record_lineage(db, key, p, ns)
 
 
 def recover(db, targets=None, *, after_chunk=None):
     lineage_since = time.time_ns() - LINEAGE_LOOKBACK_NS
+    with write(db):
+        # Backfill ignores older records, so their receipts can no longer prevent a duplicate.
+        db.execute("DELETE FROM lineage_receipts WHERE at_ns<?", (lineage_since,))
+    backfill = dict(db.execute("SELECT session, position FROM lineage_backfill"))
     sessions = db.execute("SELECT session,home,offset FROM sessions WHERE agent='codex'")
     by_home = {str(HOME): {}} if OPT_IN else {}
     for session, home, offset in sessions:
@@ -1014,11 +1026,15 @@ def recover(db, targets=None, *, after_chunk=None):
                     if metadata.st_size < offset:
                         offset = 0
                     # Older installs have already processed a prefix. Scan it for lineage only.
-                    # Both cursors and receipts commit with the outbox, including on upgrade.
+                    # The cursor and receipts commit with the outbox, including on upgrade.
                     position = offset
-                    if offset and metadata.st_mtime_ns >= lineage_since:
-                        cursor = db.execute("SELECT offset FROM lineage_offsets WHERE session=?", (session,)).fetchone()
-                        position = min(offset, cursor[0] if cursor else 0)
+                    if session in backfill:
+                        if offset and metadata.st_mtime_ns >= lineage_since:
+                            position = min(offset, backfill[session])
+                        else:
+                            # Nothing recent is left to link, or the whole file is reprocessed.
+                            db.execute("DELETE FROM lineage_backfill WHERE session=?", (session,))
+                            del backfill[session]
                     stream.seek(position)
                     while True:
                         lines = []
@@ -1051,8 +1067,15 @@ def recover(db, targets=None, *, after_chunk=None):
                                 "UPDATE sessions SET offset=? WHERE agent='codex' AND session=?",
                                 (max(offset, stream.tell()), session),
                             )
-                            db.execute("INSERT OR REPLACE INTO lineage_offsets VALUES (?,?)", (session, stream.tell()))
+                            if session in backfill:
+                                if stream.tell() < offset:
+                                    db.execute("UPDATE lineage_backfill SET position=? WHERE session=?",
+                                               (stream.tell(), session))
+                                else:
+                                    db.execute("DELETE FROM lineage_backfill WHERE session=?", (session,))
                         offsets[session] = max(offset, stream.tell())
+                        if stream.tell() >= offset:
+                            backfill.pop(session, None)
                         if after_chunk:
                             after_chunk(db)
             except OSError:

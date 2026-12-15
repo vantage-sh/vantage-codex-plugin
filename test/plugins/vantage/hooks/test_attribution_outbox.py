@@ -861,6 +861,44 @@ class HookTest(unittest.TestCase):
 
         return session, path, append
 
+    def upgrade(self, session, offset):
+        # Simulate a session that older hooks processed before connect() seeded the backfill.
+        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (offset, session))
+        self.db.execute("INSERT INTO lineage_backfill VALUES (?,0)", (session,))
+
+    def test_lineage_backfill_is_seeded_once_for_processed_sessions(self):
+        state = self.root / "legacy-lineage"
+        state.mkdir()
+        with closing(sqlite3.connect(state / "state.sqlite", isolation_level=None)) as db:
+            db.execute(
+                "CREATE TABLE sessions (agent TEXT, session TEXT, home TEXT, offset INTEGER DEFAULT 0, "
+                "PRIMARY KEY(agent, session))"
+            )
+            db.execute("INSERT INTO sessions VALUES ('codex','done','home',123), ('codex','new','home',0)")
+        with patch.object(store, "STATE", state):
+            with closing(store.connect()) as db:
+                self.assertEqual(db.execute("SELECT * FROM lineage_backfill").fetchall(), [("done", 0)])
+                db.execute("DELETE FROM lineage_backfill")
+            with closing(store.connect()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM lineage_backfill").fetchone()[0], 0)
+
+    def test_lineage_skips_lines_rejected_as_invalid(self):
+        session, path, append = self.child_rollout()
+        append("a", "first")
+        with patch.object(store, "correlation", side_effect=TypeError):
+            recover(self.db)
+        self.assertNotIn(store.LINEAGE, [e["event.name"] for e in self.payloads()])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_receipts").fetchone()[0], 0)
+
+    def test_lineage_receipts_expire_with_the_backfill_window(self):
+        session, path, append = self.child_rollout()
+        append("old", "first", days_ago=8)
+        append("new", "second")
+        recover(self.db)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_receipts").fetchone()[0], 2)
+        recover(self.db)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_receipts").fetchone()[0], 1)
+
     def test_lineage_tracks_each_root_per_child_turn_across_delivery(self):
         session, path, append = self.child_rollout()
         append("a", "first")
@@ -898,7 +936,7 @@ class HookTest(unittest.TestCase):
             stream.write("{}\n" * 126)
         append("b", "second")
         offset = path.stat().st_size
-        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (offset, session))
+        self.upgrade(session, offset)
         append("c", "new")
 
         def interrupt(db):
@@ -911,16 +949,17 @@ class HookTest(unittest.TestCase):
         recover(self.db)
         recover(self.db)
         self.assertEqual([(e["event.name"], e["turn.id"]) for e in self.payloads()], [
-            (store.LINEAGE, "a"), (store.LINEAGE, "b"), (store.LINEAGE, "c"),
-            (store.TURN, "c"), (store.REQUEST, "c"),
+            (store.LINEAGE, "a"), (store.LINEAGE, "b"),
+            (store.TURN, "c"), (store.REQUEST, "c"), (store.LINEAGE, "c"),
         ])
         self.assertEqual(self.db.execute("SELECT offset FROM sessions").fetchone()[0], path.stat().st_size)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_backfill").fetchone()[0], 0)
 
     def test_lineage_upgrade_respects_opt_in(self):
         session, path, append = self.child_rollout()
         append("before", "first", days_ago=2)
         append("after", "second")
-        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (path.stat().st_size, session))
+        self.upgrade(session, path.stat().st_size)
         with patch.object(store, "OPT_IN", time.time_ns() - 86400 * 10**9), patch.object(store, "HOME", self.root):
             recover(self.db)
         self.assertEqual([e["turn.id"] for e in self.payloads()], ["after"])
