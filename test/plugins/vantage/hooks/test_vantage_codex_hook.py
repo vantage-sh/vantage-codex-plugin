@@ -217,11 +217,18 @@ class VantageCodexHookTest(unittest.TestCase):
         })
 
     def test_concurrent_diagnostics_claim_each_interval_once(self):
-        with mock.patch.object(HOOK, "CONNECTION", self.directory / "connection.json"), \
+        settings = dict(CONNECTION=self.directory / "connection.json", STATE=self.directory, TOKEN="fixture-token")
+        # A competing caller can time out on the SQLite lock. Exercise the same best-effort
+        # path as the hook and count worker launches across all callers.
+        with mock.patch.multiple(HOOK, **settings), mock.patch.object(HOOK.time, "time") as clock, \
+                mock.patch.object(HOOK, "start_background") as start, \
                 ThreadPoolExecutor(max_workers=8) as pool:
-            for now, expected in ((100, 1), (3699, 0), (3700, 1)):
-                self.assertEqual(sum(pool.map(lambda _: HOOK.claim_diagnostic("same", now), range(8))), expected)
-            self.assertTrue(HOOK.claim_diagnostic("different", now))
+            for now, expected in ((100, 1), (3699, 1), (3700, 2)):
+                clock.return_value = now
+                list(pool.map(HOOK.report_error, ["ingest_unavailable"] * 8))
+                self.assertEqual(start.call_count, expected)
+            HOOK.report_error("ingest_rejected")
+            self.assertEqual(start.call_count, 3)
 
     def test_hook_failure_reports_only_known_hook_names_even_if_outbox_cannot_open(self):
         settings = dict(CONNECTION=self.directory / "connection.json", STATE=self.directory, TOKEN="fixture-token")
