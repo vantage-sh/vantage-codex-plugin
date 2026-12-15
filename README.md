@@ -140,8 +140,8 @@ credential, including when a separate classifier credential fails.
 | Error | Meaning |
 | --- | --- |
 | `classifier_fetch_failed` | The session-start refresh failed. Cached rules remain available. A 304 response is normal and produces no error. |
-| `local_state_error` | The hook could not finish processing a local event. |
-| `ingest_rejected` | The attribution sender received an explicit rejection. |
+| `local_state_error` | A hook failed or the plugin encountered an error processing buffered model requests. |
+| `ingest_rejected` | Ingest rejected one or more records, including partial rejections and oversized deliveries. |
 | `ingest_unavailable` | The sender could not confirm delivery for another reason, such as a timeout or rate limit. |
 
 Each record includes the error code, component, time, severity, plugin and

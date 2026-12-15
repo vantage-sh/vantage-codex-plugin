@@ -1,4 +1,5 @@
 from contextlib import closing, redirect_stdout
+import base64
 import io
 import os
 import datetime
@@ -257,6 +258,53 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(self.payloads(), initial)
         self.assertEqual(self.db.execute("SELECT failures FROM sender").fetchone()[0], 3)
 
+    def test_grpc_partial_success_and_resource_limits_label_retained_batches(self):
+        store.enqueue(self.db, store.REQUEST, ("codex", "s", "t"), {"status": "completed"})
+        initial = self.payloads()
+        # google.rpc.Status.details contains a google.protobuf.Any wrapping RetryInfo.
+        retry_info = store.string(1, "type.googleapis.com/google.rpc.RetryInfo") + store.message(
+            2, store.message(1, b"\x08\x05")
+        )
+        status = b"\x08\x08" + store.string(2, "retry") + store.message(3, retry_info)
+        details = b"Grpc-Status-Details-Bin: " + base64.b64encode(status).rstrip(b"=")
+        oversize = b"grpc-status-details-bin: " + base64.b64encode(b"\x08\x08" + store.string(2, "oversize"))
+        partial = store.message(1, b"\x08\x01" + store.string(2, "records dropped by ingest"))
+        frame = b"\x00" + len(partial).to_bytes(4, "big") + partial
+        for trailers, body, code in [
+            (b"grpc-status: 0", frame, "ingest_rejected"),
+            (b"grpc-status: 0", frame[:-1], "ingest_unavailable"),
+            (b"grpc-status: 8", b"", "ingest_rejected"),
+            (b"grpc-status: 8\r\n" + oversize, b"", "ingest_rejected"),
+            (b"grpc-status: 8\r\n" + details, b"", "ingest_unavailable"),
+            (b"grpc-status: 8\r\ngrpc-status-details-bin: invalid!", b"", "ingest_unavailable"),
+        ]:
+            def export(*args):
+                store.require_ack(b"HTTP/2 200\r\n" + trailers + b"\r\n", body)
+
+            self.db.execute("UPDATE sender SET retry_at=0")
+            with self.subTest(trailers=trailers, body=body), patch.object(store, "export", export), \
+                    patch.object(store, "report_error") as report:
+                store.send_batch_if_due(self.db)
+                store.send_batch_if_due(self.db)
+                report.assert_called_once_with(code, http_status=None)
+                self.assertEqual(self.payloads(), initial)
+
+    def test_only_positive_rejected_counts_are_explicit_rejections(self):
+        for body, rejected in [
+            (bytes.fromhex("0a020801"), True),
+            (store.message(1, b"\x08" + store.varint(128) + store.string(2, "dropped")), True),
+            (store.message(1, store.string(2, "warning")), False),
+            (bytes.fromhex("0a020800"), False),
+            (bytes.fromhex("0a020880"), False),
+            (bytes.fromhex("0a030801"), False),
+            (store.message(1, b"\x08" + store.varint(2**64 - 1)), False),
+            (store.message(1, b"\x08\x01\x12\x02x"), False),
+        ]:
+            with self.subTest(body=body):
+                with self.assertRaises(store.ExportFailure) as caught:
+                    store.require_logs_ack(body)
+                self.assertEqual(caught.exception.rejected, rejected)
+
     def test_grpc_rejection_and_curl_http_error_preserve_distinct_status_types(self):
         with self.assertRaises(store.ExportFailure) as caught:
             store.require_ack(b"HTTP/2 200\r\ngrpc-status: 16\r\n", b"")
@@ -306,26 +354,31 @@ class HookTest(unittest.TestCase):
                     store, "ENDPOINT", endpoint
                 ), patch.object(store, "TOKEN", "fixture-token"):
                     windows.name = "nt"
-                    for status, content_type, body, length, accepted in [
-                        (200, proto, b"\x0a\x02\x08\x01", 4, False),
-                        (200, proto, b"", 2, False),  # truncated ACK
-                        (200, "text/html", b"", 0, False),
-                        (204, proto, b"", 0, False),
-                        (503, proto, b"", 0, False),
-                        (200, proto, b"", 0, True),
-                        (200, proto, b"\x0a\x00", 2, True),
+                    for status, content_type, body, length, diagnostic in [
+                        (200, proto, b"\x0a\x02\x08\x01", 4, "ingest_rejected"),
+                        (200, proto, b"\x0a\x02\x08\x01", 5, "ingest_unavailable"),
+                        (200, proto, b"", 2, "ingest_unavailable"),  # truncated ACK
+                        (200, "text/html", b"", 0, "ingest_unavailable"),
+                        (204, proto, b"", 0, "ingest_unavailable"),
+                        (413, proto, b"", 0, "ingest_rejected"),
+                        (503, proto, b"", 0, "ingest_unavailable"),
+                        (200, proto, b"", 0, None),
+                        (200, proto, b"\x0a\x00", 2, None),
                     ]:
                         with self.subTest(status=status, body=body, length=length):
                             if not self.payloads():
                                 store.enqueue(self.db, store.REQUEST, ("codex", "s", "t"), {"status": "completed"})
                             timestamp, payload = self.db.execute("SELECT timestamp,payload FROM outbox").fetchone()
                             expected = store.encode_logs("vantage-agent-hook", [(timestamp, json.loads(payload))])
-                            if accepted:
-                                drain(self.db)
-                            else:
-                                with self.assertRaises((RuntimeError, OSError)):
-                                    drain(self.db)
-                            self.assertEqual(bool(self.payloads()), not accepted)
+                            self.db.execute("UPDATE sender SET retry_at=0")
+                            with patch.object(store, "report_error") as report:
+                                store.send_batch_if_due(self.db)
+                                if diagnostic:
+                                    http_status = status if status >= 400 else None
+                                    report.assert_called_once_with(diagnostic, http_status=http_status)
+                                else:
+                                    report.assert_not_called()
+                            self.assertEqual(bool(self.payloads()), bool(diagnostic))
                             self.assertEqual(requests[-1], (
                                 "/v1/logs", "Bearer fixture-token", proto,
                                 f"vantage-codex-plugin/{store.PLUGIN_VERSION}", expected,
@@ -387,7 +440,9 @@ class HookTest(unittest.TestCase):
         (queue / "pending.incomplete").write_text("{")
         (queue / "request.invalid").write_text("{")
 
-        handle(self.db, "codex", dict(request, hook_event_name="Stop", cli_version="test"))
+        with patch.object(store, "report_error") as report:
+            handle(self.db, "codex", dict(request, hook_event_name="Stop", cli_version="test"))
+            report.assert_called_once_with("local_state_error", hook="PostModelRequest")
 
         events = self.payloads()
         model_requests = [event for event in events if event["event.name"] == store.REQUEST]
@@ -399,6 +454,30 @@ class HookTest(unittest.TestCase):
         self.assertEqual(list(queue.iterdir()), [queue / "pending.incomplete"])
         store.launch.assert_called_once_with(self.db)
 
+    def test_spool_failure_reports_model_request_and_continues_stop(self):
+        event = {"session_id": "s", "turn_id": "t", "hook_event_name": "Stop", "cli_version": "test"}
+        for error in (sqlite3.OperationalError("private"), OSError("private")):
+            with self.subTest(error=error), patch.object(store, "drain_model_requests", side_effect=error), \
+                    patch.object(store, "report_error") as report:
+                handle(self.db, "codex", event)
+                report.assert_called_once_with("local_state_error", hook="PostModelRequest")
+                self.assertIn("ended_ns", json.loads(self.payloads()[-1]["state"]))
+        self.assertEqual(store.launch.call_count, 2)
+
+    def test_spool_reports_unreadable_files_once_and_ignores_concurrent_removal(self):
+        queue = self.root / "vantage/model-requests"
+        queue.mkdir(parents=True)
+        for name in ("request.first", "request.second"):
+            (queue / name).touch()
+        with patch.object(store, "report_error") as report:
+            with patch.object(Path, "read_bytes", side_effect=FileNotFoundError):
+                store.drain_model_requests(self.db, self.root)
+            report.assert_not_called()
+            with patch.object(Path, "read_bytes", side_effect=PermissionError):
+                store.drain_model_requests(self.db, self.root)
+            report.assert_called_once_with("local_state_error", hook="PostModelRequest")
+            self.assertEqual(len(list(queue.iterdir())), 2)
+
     def test_session_end_retries_after_interrupted_spool_cleanup(self):
         queue = self.root / "vantage/model-requests"
         queue.mkdir(parents=True)
@@ -406,8 +485,9 @@ class HookTest(unittest.TestCase):
         queued = queue / "request.fixture"
         queued.write_text(json.dumps(request))
         event = {"session_id": "s", "cli_version": "test"}
-        with patch.object(Path, "unlink", side_effect=PermissionError):
+        with patch.object(Path, "unlink", side_effect=PermissionError), patch.object(store, "report_error") as report:
             handle(self.db, "codex", dict(event, hook_event_name="Stop"))
+            report.assert_called_once_with("local_state_error", hook="PostModelRequest")
         self.assertTrue(queued.exists())
         self.assertEqual(sum(row["event.name"] == store.REQUEST for row in self.payloads()), 1)
         self.db.execute("DELETE FROM outbox")  # Simulate an acknowledgement before the retry.

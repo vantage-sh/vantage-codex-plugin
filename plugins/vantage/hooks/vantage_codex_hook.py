@@ -6,6 +6,7 @@ SQLite captures evidence. A detached copy of this script exports OTLP logs.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import errno
 import hashlib
@@ -1160,30 +1161,108 @@ class ExportFailure(RuntimeError):
         )
 
 
+MAX_RESPONSE_BYTES = 16 * 1024
+
+
+def response_fields(data):
+    """Read the varint and length-delimited fields used by OTLP responses and gRPC status details."""
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ValueError("response too large")
+    offset = 0
+
+    def read_varint():
+        nonlocal offset
+        value = 0
+        for shift in range(0, 64, 7):
+            if offset == len(data):
+                break
+            byte = data[offset]
+            offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128 and value < 1 << 64:
+                return value
+        raise ValueError("invalid varint")
+
+    fields = []
+    while offset < len(data):
+        number, wire_type = divmod(read_varint(), 8)
+        if not 0 < number < 1 << 29 or wire_type not in (0, 2):
+            raise ValueError("unsupported response field")
+        value = read_varint()
+        if wire_type == 2:
+            end = offset + value
+            if end > len(data):
+                raise ValueError("truncated response")
+            value = data[offset:end]
+            offset = end
+        fields.append((number, value))
+    return fields
+
+
+def require_logs_ack(body):
+    # Only a full ACK retires the batch. Decode partial success solely to label the failure.
+    if body in (b"", b"\x0a\x00"):
+        return
+    try:
+        # ExportLogsServiceResponse.partial_success and its rejected_log_records are both field 1.
+        (partial,) = [value for key, value in response_fields(body) if key == 1]
+        if isinstance(partial, bytes):
+            (count,) = [value for key, value in response_fields(partial) if key == 1]
+            if isinstance(count, int) and 0 < count < 1 << 63:
+                raise ExportFailure("collector rejected log records; batch retained", rejected=True)
+    except ValueError:
+        pass
+    raise ExportFailure("collector returned a partial or unrecognized response; batch retained")
+
+
+def resource_exhausted_rejection(fields):
+    # Ingest attaches google.rpc.RetryInfo for throttling, but not for oversized deliveries.
+    for line in fields:
+        key, _, value = line.partition(b":")
+        if key.lower() != b"grpc-status-details-bin":
+            continue
+        try:
+            encoded = value.strip()
+            if len(encoded) > MAX_RESPONSE_BYTES * 2:
+                return False
+            status = base64.b64decode(encoded + b"=" * (-len(encoded) % 4), validate=True)
+            details = response_fields(status)
+            if (1, 8) not in details:
+                return False
+            for number, detail in details:
+                if number == 3 and isinstance(detail, bytes):
+                    if (1, b"type.googleapis.com/google.rpc.RetryInfo") in response_fields(detail):
+                        return False
+        except ValueError:
+            return False
+    return True
+
+
 def require_ack(headers, frame):
     # gRPC can return an HTTP 200 for a failed RPC. Also require the final
     # grpc-status and an empty ExportLogsServiceResponse (possibly containing
     # an empty partial_success submessage, as emitted by the Collector).
-    fields = headers.lower().splitlines()
+    fields = headers.splitlines()  # Binary status details use case-sensitive base64.
     # HTTPS proxies may prepend their CONNECT response.
-    fields = fields[next((i for i in reversed(range(len(fields))) if fields[i].startswith(b"http/")), 0):]
+    fields = fields[next((i for i in reversed(range(len(fields))) if fields[i].lower().startswith(b"http/")), 0):]
     statuses = [
         line.partition(b":")[2].strip()
         for line in fields
-        if line.startswith(b"grpc-status:")
+        if line.lower().startswith(b"grpc-status:")
     ]
     if (
         not fields
-        or not re.fullmatch(rb"http/2 200\s*", fields[0])
+        or not re.fullmatch(rb"http/2 200\s*", fields[0], re.I)
         or statuses != [b"0"]
     ):
         # InvalidArgument, PermissionDenied and Unauthenticated are explicit rejections.
-        raise ExportFailure("collector did not acknowledge the gRPC export",
-                            rejected=statuses in ([b"3"], [b"7"], [b"16"]))
-    if frame not in (b"\x00\x00\x00\x00\x00", b"\x00\x00\x00\x00\x02\x0a\x00"):
-        raise RuntimeError(
-            "collector returned a partial or unrecognized response; batch retained"
+        rejected = statuses in ([b"3"], [b"7"], [b"16"]) or (
+            statuses == [b"8"] and resource_exhausted_rejection(fields)
         )
+        raise ExportFailure("collector did not acknowledge the gRPC export", rejected=rejected)
+    if len(frame) < 5 or frame[0] != 0 or int.from_bytes(frame[1:5], "big") != len(frame) - 5:
+        raise ExportFailure("invalid gRPC response frame; batch retained")
+    require_logs_ack(frame[5:])
 
 
 def export(service, records, *, token=None, endpoint=None):
@@ -1203,10 +1282,10 @@ def export(service, records, *, token=None, endpoint=None):
             with opener.open(request, timeout=5) as response:
                 if response.status != 200 or response.headers.get_content_type() != "application/x-protobuf":
                     raise RuntimeError("collector did not acknowledge the HTTP export")
-                # Only the empty response and the Collector's empty partial_success are full ACKs.
-                ack = response.read(3)
-                if response.length not in (None, 0) or ack not in (b"", b"\x0a\x00"):
-                    raise RuntimeError("collector returned a partial or unrecognized response; batch retained")
+                ack = response.read(MAX_RESPONSE_BYTES + 1)
+                if response.length not in (None, 0):
+                    raise ExportFailure("incomplete HTTP export response; batch retained")
+                require_logs_ack(ack)
         except urllib.error.HTTPError as error:
             error.close()
             raise ExportFailure(f"collector returned HTTP {error.code}; batch retained",
@@ -1458,7 +1537,12 @@ def prompt_attribution(db, key, context, changes):
 def drain_model_requests(db, home):
     spool = home / "vantage" / "model-requests"
     pending = []
-    for path in spool.glob("request.*"):
+    # glob suppresses directory read errors that should be reported by the enclosing hook.
+    try:
+        paths = [path for path in spool.iterdir() if path.name.startswith("request.")]
+    except FileNotFoundError:
+        return
+    for path in paths:
         try:
             metadata = path.lstat()
         except FileNotFoundError:
@@ -1469,6 +1553,7 @@ def drain_model_requests(db, home):
         return
 
     processed = []
+    failed = False
     with write(db):
         receipts = db.execute("SELECT name FROM model_request_receipts").fetchall()
         db.executemany(
@@ -1478,9 +1563,14 @@ def drain_model_requests(db, home):
         for captured_at, path in sorted(pending):
             try:
                 payload = json.loads(path.read_bytes())
+            except FileNotFoundError:
+                # Another hook may have drained this file since we listed it.
+                continue
             except OSError:
+                failed = True
                 continue
             except (ValueError, RecursionError):
+                failed = True
                 payload = None
             if (
                 isinstance(payload, dict) and payload.get("hook_event_name") == "PostModelRequest"
@@ -1496,7 +1586,9 @@ def drain_model_requests(db, home):
         try:
             path.unlink(missing_ok=True)
         except OSError:
-            pass
+            failed = True
+    if failed:
+        report_error("local_state_error", hook="PostModelRequest")
 
 
 def handle(db, name, payload, *, buffered_at=None):
@@ -1514,7 +1606,7 @@ def handle(db, name, payload, *, buffered_at=None):
         try:
             drain_model_requests(db, configured_home)
         except (OSError, sqlite3.Error):
-            pass
+            report_error("local_state_error", hook="PostModelRequest")
     if event == "SessionStart":
         if codex_session_start:
             managed_events = registered_hook_events(configured_home)
