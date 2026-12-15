@@ -4,13 +4,17 @@ import io
 import json
 import os
 import runpy
+import sqlite3
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -121,11 +125,13 @@ class VantageCodexHookTest(unittest.TestCase):
         with mock.patch.object(HOOK, "CONNECTION", connection), \
                 mock.patch.object(HOOK, "STATE"), mock.patch.object(HOOK, "TOKEN"), \
                 mock.patch.object(HOOK, "OPT_IN"), mock.patch.object(HOOK, "ENDPOINT"), \
-                mock.patch.object(HOOK.urllib.request, "build_opener", return_value=opener):
+                mock.patch.object(HOOK.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(HOOK, "start_background") as start:
             HOOK.load_connection()
             with closing(HOOK.connect()) as db:
                 for _ in errors:
                     self.assertTrue(HOOK.refresh_classifier(env, stderr=io.StringIO(), db=db))
+            start.assert_called_once_with("diagnostic", "classifier_fetch_failed", "--hook", "SessionStart")
 
         self.assertEqual("# Test classifier\n", (codex_home / "vantage" / "classifier.md").read_text(encoding="utf-8"))
         result = subprocess.run(
@@ -137,6 +143,121 @@ class VantageCodexHookTest(unittest.TestCase):
         self.assertIn(f"python_executable {sys.executable}", status)
         self.assertIn("classifier_tls_error 2", status)
         self.assertIn("classifier_cert_error 2", status)
+
+    def test_classifier_failure_sends_one_private_diagnostic_from_detached_worker(self):
+        requests = []
+
+        class Collector(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append((self.path, self.headers, self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(307)
+                self.send_header("Location", "/should-not-follow")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        home = self.directory
+        self.install_cached_classifier(home, token=True)
+        connection = home / "vantage/connection.json"
+        with HTTPServer(("127.0.0.1", 0), Collector) as server, ExitStack() as cleanup:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+            worker.start()
+            cleanup.callback(worker.join)
+            cleanup.callback(server.shutdown)
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1/logs?private=secret#fragment"
+            connection.write_text(json.dumps({"endpoint": endpoint, "token": "fixture-token", "since_ns": 1}))
+            processes = []
+            popen = subprocess.Popen
+
+            def spawn(*args, **kwargs):
+                processes.append(popen(*args, **kwargs))
+                return processes[-1]
+
+            settings = dict(CONNECTION=connection, STATE=None, TOKEN=None, OPT_IN=None, ENDPOINT=None)
+            with mock.patch.dict(os.environ, CODEX_HOME=str(home)), mock.patch.multiple(HOOK, **settings), \
+                    mock.patch.object(HOOK.urllib.request, "build_opener") as opener, \
+                    mock.patch.object(HOOK.subprocess, "Popen", side_effect=spawn):
+                HOOK.load_connection()
+                opener.return_value.open.side_effect = [
+                    urllib.error.HTTPError("https://example.invalid", code, "private message", {}, io.BytesIO())
+                    for code in (304, 401, 401)
+                ]
+                for _ in range(3):
+                    self.assertTrue(HOOK.refresh_classifier(os.environ, stderr=io.StringIO()))
+                self.assertEqual(len(processes), 1)
+                with processes[0] as process:
+                    self.assertEqual(process.wait(timeout=10), 0)
+                    self.assertNotIn("fixture-token", str(process.args))
+                    self.assertNotIn("classifier-token", str(process.args))
+
+        self.assertEqual((home / "vantage/classifier.md").read_text(), "# Test classifier\n")
+        self.assertEqual(len(requests), 1)
+        path, headers, body = requests[0]
+        self.assertEqual(path, "/v1/diagnostics/logs")
+        self.assertEqual(headers["Authorization"], "Bearer fixture-token")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(headers["User-Agent"], HOOK.USER_AGENT)
+        for private in (b"fixture-token", b"classifier-token", b"private message", b"Test classifier"):
+            self.assertNotIn(private, body)
+        resource = json.loads(body)["resourceLogs"][0]
+        attrs = {item["key"]: item["value"]["stringValue"] for item in resource["resource"]["attributes"]}
+        self.assertEqual(attrs["service.name"], "vantage-codex-plugin")
+        self.assertEqual(attrs["service.version"], HOOK.PLUGIN_VERSION)
+        self.assertEqual(attrs["process.runtime.name"], "python")
+        record = resource["scopeLogs"][0]["logRecords"][0]
+        self.assertEqual((record["severityNumber"], record["severityText"]), (17, "ERROR"))
+        self.assertNotIn("body", record)
+        self.assertEqual({item["key"]: item["value"] for item in record["attributes"]}, {
+            "event.name": {"stringValue": "plugin.error"},
+            "error.type": {"stringValue": "classifier_fetch_failed"},
+            "vantage.component": {"stringValue": "configuration"},
+            "vantage.hook": {"stringValue": "SessionStart"},
+            "http.response.status_code": {"intValue": "401"},
+        })
+
+    def test_concurrent_diagnostics_claim_each_interval_once(self):
+        settings = dict(CONNECTION=self.directory / "connection.json", STATE=self.directory, TOKEN="fixture-token")
+        # A competing caller can time out on the SQLite lock. Exercise the same best-effort
+        # path as the hook and count worker launches across all callers.
+        with mock.patch.multiple(HOOK, **settings), mock.patch.object(HOOK.time, "time") as clock, \
+                mock.patch.object(HOOK, "start_background") as start, \
+                ThreadPoolExecutor(max_workers=8) as pool:
+            for now, expected in ((100, 1), (3699, 1), (3700, 2)):
+                clock.return_value = now
+                list(pool.map(HOOK.report_error, ["ingest_unavailable"] * 8))
+                self.assertEqual(start.call_count, expected)
+            HOOK.report_error("ingest_rejected")
+            self.assertEqual(start.call_count, 3)
+
+    def test_hook_failure_reports_only_known_hook_names_even_if_outbox_cannot_open(self):
+        settings = dict(CONNECTION=self.directory / "connection.json", STATE=self.directory, TOKEN="fixture-token")
+        with mock.patch.object(HOOK, "load_connection"), mock.patch.multiple(HOOK, **settings), \
+                mock.patch.object(HOOK, "connect", side_effect=sqlite3.Error("private path")), \
+                mock.patch.object(HOOK, "start_background", side_effect=OSError()) as start, \
+                mock.patch.object(sys, "argv", ["hook"]), mock.patch.object(sys, "stderr", io.StringIO()):
+            for event in ("Stop", "private event"):
+                with mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"hook_event_name": event}))):
+                    HOOK.main()
+            self.assertEqual(start.call_args_list, [
+                mock.call("diagnostic", "local_state_error", "--hook", "Stop"),
+                mock.call("diagnostic", "local_state_error"),
+            ])
+
+    def test_diagnostics_require_same_connection_and_skip_unavailable_throttle(self):
+        with mock.patch.multiple(HOOK, TOKEN=None, STATE=self.directory), \
+                mock.patch.object(HOOK, "start_background") as start, \
+                mock.patch.object(HOOK, "claim_diagnostic", side_effect=sqlite3.OperationalError()) as claim:
+            HOOK.report_error("local_state_error")
+            claim.assert_not_called()
+            HOOK.TOKEN = "fixture-token"
+            HOOK.report_error("local_state_error")
+            claim.assert_called_once()
+            start.assert_not_called()
+            with mock.patch.object(HOOK, "load_connection"), mock.patch.object(HOOK, "send_diagnostic") as send, \
+                    mock.patch.object(sys, "argv", ["hook", "diagnostic", "local_state_error", "--binding", "old"]):
+                HOOK.main()
+                send.assert_not_called()
 
     @unittest.skipUnless(os.name != "nt" and Path("/usr/bin/python3").is_file(), "requires /usr/bin/python3")
     def test_launcher_prefers_homebrew_when_macos_resolves_system_python(self):
