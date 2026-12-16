@@ -672,15 +672,6 @@ def connect():
             # Another hook process may have migrated the table while we waited for the write lock.
             if not any(column[1] == "managed_hook_events" for column in db.execute("PRAGMA table_info(sessions)")):
                 db.execute("ALTER TABLE sessions ADD COLUMN managed_hook_events TEXT")
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lineage_backfill'").fetchone():
-        with write(db):
-            # One-time upgrade: sessions processed by older hooks get a lineage-only rescan of
-            # their processed prefix. Rows are deleted as each scan finishes, so fresh installs
-            # and finished upgrades carry no per-session cursor.
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lineage_backfill'").fetchone():
-                db.execute("CREATE TABLE lineage_backfill (session TEXT PRIMARY KEY, position INTEGER NOT NULL)")
-                db.execute("INSERT INTO lineage_backfill SELECT session, 0 FROM sessions "
-                           "WHERE agent='codex' AND offset>0")
     return db
 
 
@@ -923,13 +914,17 @@ def record_lineage(db, key, payload, timestamp):
         return
     identity = json.dumps([LINEAGE, *key, root_session, root_turn], separators=(",", ":"))
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
-    if db.execute("INSERT OR IGNORE INTO lineage_receipts VALUES (?,?)", (event_id, timestamp)).rowcount:
-        enqueue(db, LINEAGE, key, {
-            "vntg.meta.source_provider": "codex",
-            "vntg.meta.source": "rollout",
-            "vntg.meta.parent_session_id": root_session,
-            "vntg.meta.root_turn_id": root_turn,
-        }, timestamp=timestamp, event_id=event_id)
+    # Age receipts from the last observation, even when replaying old requests.
+    observed_ns = time.time_ns()
+    if db.execute("UPDATE lineage_receipts SET at_ns=? WHERE event_id=?", (observed_ns, event_id)).rowcount:
+        return
+    db.execute("INSERT INTO lineage_receipts VALUES (?,?)", (event_id, observed_ns))
+    enqueue(db, LINEAGE, key, {
+        "vntg.meta.source_provider": "codex",
+        "vntg.meta.source": "rollout",
+        "vntg.meta.parent_session_id": root_session,
+        "vntg.meta.root_turn_id": root_turn,
+    }, timestamp=timestamp, event_id=event_id)
 
 
 def project(db, session, offset, line, stream, *, lineage_since=None):
@@ -990,9 +985,14 @@ def project(db, session, offset, line, stream, *, lineage_since=None):
 
 def recover(db, targets=None, *, after_chunk=None):
     lineage_since = time.time_ns() - LINEAGE_LOOKBACK_NS
-    with write(db):
-        # Backfill ignores older records, so their receipts can no longer prevent a duplicate.
-        db.execute("DELETE FROM lineage_receipts WHERE at_ns<?", (lineage_since,))
+    # The sender holds worker.lock here. An older sender could still advance
+    # offsets while a new hook opens its connection.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lineage_backfill'").fetchone():
+        with write(db):
+            db.execute("CREATE TABLE lineage_backfill (session TEXT PRIMARY KEY, position INTEGER NOT NULL)")
+            db.execute("INSERT INTO lineage_backfill SELECT session, 0 FROM sessions "
+                       "WHERE agent='codex' AND offset>0")
+    full_scan = targets is None
     backfill = dict(db.execute("SELECT session, position FROM lineage_backfill"))
     sessions = db.execute("SELECT session,home,offset FROM sessions WHERE agent='codex'")
     by_home = {str(HOME): {}} if OPT_IN else {}
@@ -1079,10 +1079,14 @@ def recover(db, targets=None, *, after_chunk=None):
                         if after_chunk:
                             after_chunk(db)
             except OSError:
+                full_scan = False
                 db.execute("INSERT INTO diagnostics VALUES ('rollout_io_errors',1) "
                            "ON CONFLICT(name) DO UPDATE SET count=count+1")
                 continue
             db.execute("INSERT OR REPLACE INTO rollout_paths VALUES (?,?)", (session, str(path)))
+    # A resumed scan can still encounter a delivered pair, even after a long pause.
+    if full_scan:
+        db.execute("DELETE FROM lineage_receipts WHERE at_ns<?", (lineage_since,))
 
 
 # The sender only produces OTLP logs with scalar attributes. curl owns the
