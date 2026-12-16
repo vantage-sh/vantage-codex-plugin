@@ -116,16 +116,19 @@ ref, and Git configuration are unchanged. Codex turn attribution includes
 the running plugin version and, when observed at session start or resume,
 the configured Vantage hook events as a sorted JSON string.
 
-For subagents, the plugin uses the originating session and turn IDs in each
-Codex rollout to look up the prompt’s `purpose` locally. This also works for
-nested agents and reused threads. Only `purpose` carries over. The child’s
-turn snapshot marks its source as `inherited` and leaves `classifier_ran`
-unset unless the child actually ran classification.
+For each subagent turn, the plugin uses the originating session and turn IDs
+in the Codex rollout to find the initiating prompt’s classifier tags. This
+works for nested agents and reused threads. The child inherits all classifier
+dimensions, including `purpose`, `issue_id`, and custom tags. Each inherited
+tag has source `inherited`. Git and GitHub observations, `hooks_ran`, and
+`classifier_ran` stay local to each turn.
 
-The child’s own classification takes precedence, including an empty result
-or a cleared purpose. If the original purpose arrives late, changes, or is
-removed, the plugin updates affected child snapshots on the same installation
-and connection. Conflicting origins remove inherited purpose. After an upgrade,
+A child’s full classification replaces the inherited tags, even when empty.
+Setting or clearing one dimension overrides just that dimension. The child’s
+own Git ticket and GitHub PR details take precedence over inherited values.
+If the initiating prompt’s tags arrive late, change, or are removed, the
+plugin updates affected child snapshots on the same installation and
+connection. Conflicting origins remove inherited tags. After an upgrade,
 recovery resumes at each rollout’s saved position without a historical scan.
 
 On macOS and Linux, the model-request hook queues its input in private files under
