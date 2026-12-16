@@ -399,7 +399,6 @@ def git_observation(db, cwd, salt, *, observe=True):
 REQUEST = "vantage.request_correlation"
 TURN = "vantage.turn_attribution"
 LINEAGE = "vntg.event.turn_lineage"
-LINEAGE_LOOKBACK_NS = 7 * 24 * 60 * 60 * 1_000_000_000
 TURN_EXECUTION_TAGS = ("hooks_ran", "classifier_ran")
 HOOK_EVENTS_ATTRIBUTE = "vantage.plugin.hook_events"
 HOME = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
@@ -662,7 +661,7 @@ def connect():
         INSERT OR IGNORE INTO sender(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS recovery_queue (session TEXT PRIMARY KEY, generation INTEGER);
         CREATE TABLE IF NOT EXISTS rollout_paths (session TEXT PRIMARY KEY, path TEXT);
-        CREATE TABLE IF NOT EXISTS lineage_receipts (event_id TEXT PRIMARY KEY, at_ns INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS lineage_receipts (event_id TEXT PRIMARY KEY, at_ns INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS model_request_receipts (name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS versions_at (agent TEXT, session TEXT, at_ns INTEGER, version TEXT,
             PRIMARY KEY(agent,session,at_ns));
@@ -914,11 +913,8 @@ def record_lineage(db, key, payload, timestamp):
         return
     identity = json.dumps([LINEAGE, *key, root_session, root_turn], separators=(",", ":"))
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
-    # Age receipts from the last observation, even when replaying old requests.
-    observed_ns = time.time_ns()
-    if db.execute("UPDATE lineage_receipts SET at_ns=? WHERE event_id=?", (observed_ns, event_id)).rowcount:
+    if not db.execute("INSERT OR IGNORE INTO lineage_receipts VALUES (?,?)", (event_id, timestamp)).rowcount:
         return
-    db.execute("INSERT INTO lineage_receipts VALUES (?,?)", (event_id, observed_ns))
     enqueue(db, LINEAGE, key, {
         "vntg.meta.source_provider": "codex",
         "vntg.meta.source": "rollout",
@@ -927,11 +923,9 @@ def record_lineage(db, key, payload, timestamp):
     }, timestamp=timestamp, event_id=event_id)
 
 
-def project(db, session, offset, line, stream, *, lineage_since=None):
-    if lineage_since is not None and b'"token_usage_record"' not in line:
-        return
+def project(db, session, offset, line, stream):
     entry = json.loads(line)
-    if entry.get("type") == "session_meta" and lineage_since is None:
+    if entry.get("type") == "session_meta":
         meta = entry.get("payload", {})
         version = identifier(meta.get("cli_version"))
         if version and meta.get("id") == session:
@@ -949,10 +943,6 @@ def project(db, session, offset, line, stream, *, lineage_since=None):
     key = ("codex", session, turn)
     ns = int(when.timestamp() * 1e9)
     if OPT_IN and ns < OPT_IN:
-        return
-    if lineage_since is not None:
-        if ns >= lineage_since and isinstance(p.get("usage"), dict):
-            record_lineage(db, key, p, ns)
         return
     response = identifier(p.get("response_id"))
     event_id = str(
@@ -979,21 +969,10 @@ def project(db, session, offset, line, stream, *, lineage_since=None):
         timestamp=ns,
         event_id=event_id,
     )
-    # Link only after the request is accepted, so an invalid line never emits a lineage edge.
     record_lineage(db, key, p, ns)
 
 
 def recover(db, targets=None, *, after_chunk=None):
-    lineage_since = time.time_ns() - LINEAGE_LOOKBACK_NS
-    # The sender holds worker.lock here. An older sender could still advance
-    # offsets while a new hook opens its connection.
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lineage_backfill'").fetchone():
-        with write(db):
-            db.execute("CREATE TABLE lineage_backfill (session TEXT PRIMARY KEY, position INTEGER NOT NULL)")
-            db.execute("INSERT INTO lineage_backfill SELECT session, 0 FROM sessions "
-                       "WHERE agent='codex' AND offset>0")
-    full_scan = targets is None
-    backfill = dict(db.execute("SELECT session, position FROM lineage_backfill"))
     sessions = db.execute("SELECT session,home,offset FROM sessions WHERE agent='codex'")
     by_home = {str(HOME): {}} if OPT_IN else {}
     for session, home, offset in sessions:
@@ -1022,20 +1001,7 @@ def recover(db, targets=None, *, after_chunk=None):
             offset = offsets[session]
             try:
                 with path.open("rb") as stream:
-                    metadata = path.stat()
-                    if metadata.st_size < offset:
-                        offset = 0
-                    # Older installs have already processed a prefix. Scan it for lineage only.
-                    # The cursor and receipts commit with the outbox, including on upgrade.
-                    position = offset
-                    if session in backfill:
-                        if offset and metadata.st_mtime_ns >= lineage_since:
-                            position = min(offset, backfill[session])
-                        else:
-                            # Nothing recent is left to link, or the whole file is reprocessed.
-                            db.execute("DELETE FROM lineage_backfill WHERE session=?", (session,))
-                            del backfill[session]
-                    stream.seek(position)
+                    stream.seek(offset if path.stat().st_size >= offset else 0)
                     while True:
                         lines = []
                         for _ in range(128):
@@ -1050,8 +1016,7 @@ def recover(db, targets=None, *, after_chunk=None):
                         with write(db):
                             for start, line in lines:
                                 try:
-                                    project(db, session, start, line, stream,
-                                            lineage_since=lineage_since if start < offset else None)
+                                    project(db, session, start, line, stream)
                                 except (
                                     ValueError,
                                     KeyError,
@@ -1065,28 +1030,16 @@ def recover(db, targets=None, *, after_chunk=None):
                                     )
                             db.execute(
                                 "UPDATE sessions SET offset=? WHERE agent='codex' AND session=?",
-                                (max(offset, stream.tell()), session),
+                                (stream.tell(), session),
                             )
-                            if session in backfill:
-                                if stream.tell() < offset:
-                                    db.execute("UPDATE lineage_backfill SET position=? WHERE session=?",
-                                               (stream.tell(), session))
-                                else:
-                                    db.execute("DELETE FROM lineage_backfill WHERE session=?", (session,))
-                        offsets[session] = max(offset, stream.tell())
-                        if stream.tell() >= offset:
-                            backfill.pop(session, None)
+                        offsets[session] = stream.tell()
                         if after_chunk:
                             after_chunk(db)
             except OSError:
-                full_scan = False
                 db.execute("INSERT INTO diagnostics VALUES ('rollout_io_errors',1) "
                            "ON CONFLICT(name) DO UPDATE SET count=count+1")
                 continue
             db.execute("INSERT OR REPLACE INTO rollout_paths VALUES (?,?)", (session, str(path)))
-    # A resumed scan can still encounter a delivered pair, even after a long pause.
-    if full_scan:
-        db.execute("DELETE FROM lineage_receipts WHERE at_ns<?", (lineage_since,))
 
 
 # The sender only produces OTLP logs with scalar attributes. curl owns the

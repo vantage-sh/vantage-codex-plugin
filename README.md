@@ -137,10 +137,9 @@ child turn and root turn pair. Codex records the child as `thread_id` and
 The event carries the root session in `vntg.meta.parent_session_id`, even for
 nested agents. Missing IDs and same-session records produce no link.
 
-Rerun Vantage setup after upgrading to refresh the installed hooks. Recovery
-then checks recently modified rollouts once for links the old hooks skipped.
-Only records from the past seven days created after opt-in qualify for this
-backfill. It does not resend previously processed requests or turn snapshots.
+After an upgrade, recovery continues from the saved position in each rollout.
+It skips requests the previous version already processed. The plugin keeps a
+local receipt for each link so later requests for the same pair skip it.
 
 ## Measuring the outbox
 

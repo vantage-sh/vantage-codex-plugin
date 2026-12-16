@@ -861,42 +861,15 @@ class HookTest(unittest.TestCase):
 
         return session, path, append
 
-    def upgrade(self, session, offset):
-        # Simulate a prefix processed by the previous sender before it released worker.lock.
-        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (offset, session))
-
-    def test_lineage_upgrade_waits_for_the_previous_sender_to_finish(self):
+    def test_lineage_starts_at_the_saved_rollout_offset(self):
         session, path, append = self.child_rollout()
-        append("a", "first")
-        with (store.STATE / "worker.lock").open("a+b") as lock:
-            self.assertTrue(store.try_lock(lock))
-            with closing(store.connect()) as hook:
-                launch(hook, recover_files=True, foreground=True)
-            self.upgrade(session, path.stat().st_size)
-            store.release_lock(lock)
-
-        with patch.object(store, "export") as export:
-            store.send(self.db)
-        events = [event for call in export.call_args_list for _, event in call.args[1]]
-        self.assertEqual([(e["event.name"], e["turn.id"]) for e in events], [(store.LINEAGE, "a")])
-
-    def test_lineage_backfill_is_seeded_once_for_processed_sessions(self):
-        state = self.root / "legacy-lineage"
-        state.mkdir()
-        with closing(sqlite3.connect(state / "state.sqlite", isolation_level=None)) as db:
-            db.execute(
-                "CREATE TABLE sessions (agent TEXT, session TEXT, home TEXT, offset INTEGER DEFAULT 0, "
-                "PRIMARY KEY(agent, session))"
-            )
-            db.execute("INSERT INTO sessions VALUES ('codex','done','home',123), ('codex','new','home',0)")
-        with patch.object(store, "STATE", state):
-            with closing(store.connect()) as db:
-                recover(db)
-                self.assertEqual(db.execute("SELECT * FROM lineage_backfill").fetchall(), [("done", 0)])
-                db.execute("DELETE FROM lineage_backfill")
-            with closing(store.connect()) as db:
-                recover(db)
-                self.assertEqual(db.execute("SELECT count(*) FROM lineage_backfill").fetchone()[0], 0)
+        append("processed", "first")
+        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (path.stat().st_size, session))
+        append("unread", "second")
+        recover(self.db)
+        self.assertEqual([(e["event.name"], e["turn.id"]) for e in self.payloads()], [
+            (store.TURN, "unread"), (store.REQUEST, "unread"), (store.LINEAGE, "unread"),
+        ])
 
     def test_lineage_skips_lines_rejected_as_invalid(self):
         session, path, append = self.child_rollout()
@@ -905,23 +878,6 @@ class HookTest(unittest.TestCase):
             recover(self.db)
         self.assertNotIn(store.LINEAGE, [e["event.name"] for e in self.payloads()])
         self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_receipts").fetchone()[0], 0)
-
-    def test_lineage_receipts_expire_after_processing_old_requests(self):
-        session, path, append = self.child_rollout()
-        append("a", "first", days_ago=8)
-        with patch.object(store.time, "time_ns", return_value=time.time_ns()) as clock:
-            recover(self.db)
-            with patch.object(store, "export"):
-                drain(self.db)
-            clock.return_value += store.LINEAGE_LOOKBACK_NS + 1
-            recover(self.db, targets=set())
-            append("a", "first", days_ago=8)
-            recover(self.db)
-            self.assertEqual([e["event.name"] for e in self.payloads()], [store.REQUEST])
-            self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_receipts").fetchone()[0], 1)
-            clock.return_value += store.LINEAGE_LOOKBACK_NS + 1
-            recover(self.db)
-            self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_receipts").fetchone()[0], 0)
 
     def test_lineage_tracks_each_root_per_child_turn_across_delivery(self):
         session, path, append = self.child_rollout()
@@ -948,49 +904,19 @@ class HookTest(unittest.TestCase):
             self.assertNotIn("fp.input_tokens", link)
         with patch.object(store, "export"):
             drain(self.db)
-        append("a", "first")
-        recover(self.db)
+        with patch.object(store.time, "time_ns", return_value=time.time_ns() + 30 * 86400 * 10**9):
+            recover(self.db)
+            append("a", "first")
+            recover(self.db)
         self.assertEqual([e["event.name"] for e in self.payloads()], [store.REQUEST])
 
-    def test_lineage_upgrade_resumes_without_replaying_requests_or_rewinding_usage(self):
+    def test_lineage_respects_opt_in(self):
         session, path, append = self.child_rollout()
-        append("expired", "old", days_ago=8)
-        append("a", "first", days_ago=6)
-        with path.open("a") as stream:
-            stream.write("{}\n" * 126)
-        append("a", "first", days_ago=4)
-        append("b", "second")
-        offset = path.stat().st_size
-        self.upgrade(session, offset)
-        append("c", "new")
-
-        def interrupt(db):
-            raise RuntimeError("interrupted")
-
-        with self.assertRaises(RuntimeError):
-            recover(self.db, after_chunk=interrupt)
-        self.assertEqual(self.db.execute("SELECT offset FROM sessions").fetchone()[0], offset)
-        self.assertEqual([(e["event.name"], e["turn.id"]) for e in self.payloads()], [(store.LINEAGE, "a")])
-        with patch.object(store, "export"):
-            drain(self.db)
-        with patch.object(store.time, "time_ns", return_value=time.time_ns() + 2 * 86400 * 10**9):
+        append("before", "first", days_ago=32)
+        append("after", "second", days_ago=30)
+        with patch.object(store, "OPT_IN", time.time_ns() - 31 * 86400 * 10**9), patch.object(store, "HOME", self.root):
             recover(self.db)
-            recover(self.db)
-        self.assertEqual([(e["event.name"], e["turn.id"]) for e in self.payloads()], [
-            (store.LINEAGE, "b"),
-            (store.TURN, "c"), (store.REQUEST, "c"), (store.LINEAGE, "c"),
-        ])
-        self.assertEqual(self.db.execute("SELECT offset FROM sessions").fetchone()[0], path.stat().st_size)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_backfill").fetchone()[0], 0)
-
-    def test_lineage_upgrade_respects_opt_in(self):
-        session, path, append = self.child_rollout()
-        append("before", "first", days_ago=2)
-        append("after", "second")
-        self.upgrade(session, path.stat().st_size)
-        with patch.object(store, "OPT_IN", time.time_ns() - 86400 * 10**9), patch.object(store, "HOME", self.root):
-            recover(self.db)
-        self.assertEqual([e["turn.id"] for e in self.payloads()], ["after"])
+        self.assertEqual([e["turn.id"] for e in self.payloads() if e["event.name"] == store.LINEAGE], ["after"])
 
     def test_recovery_handles_partial_lines_parent_history_and_retries(self):
         session = str(uuid.uuid4())
