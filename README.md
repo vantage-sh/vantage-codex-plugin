@@ -116,6 +116,17 @@ ref, and Git configuration are unchanged. Codex turn attribution includes
 the running plugin version and, when observed at session start or resume,
 the configured Vantage hook events as a sorted JSON string.
 
+For subagents, recovery links each child turn to the prompt that started it.
+The `vntg.event.turn_lineage` event identifies the child by its thread and turn
+IDs. Even for nested agents, `vntg.meta.parent_session_id` and
+`vntg.meta.root_turn_id` identify the original session and turn. Recovery
+skips links with missing IDs or matching child and root sessions.
+
+After an upgrade, recovery resumes at the saved position in each rollout.
+Previously processed requests stay untouched. The plugin stores one event ID
+per distinct link in the local outbox database to prevent duplicates across
+requests and restarts.
+
 On macOS and Linux, the model-request hook queues its input in private files under
 `${CODEX_HOME:-~/.codex}/vantage/model-requests`. The turn-end hook reads those
 files in a batch and removes them after committing the evidence to SQLite.
@@ -130,16 +141,6 @@ whose hooks never fired. Recovered Codex `vantage.request_correlation` events
 include the `rate_limits` object as a JSON string when the rollout contains a
 matching `token_count` entry or a single candidate with a rate-limit snapshot.
 Billing continues to use native usage.
-
-For subagents, recovery sends one `vntg.event.turn_lineage` event per distinct
-child turn and root turn pair. Codex records the child as `thread_id` and
-`turn_id`, and the originating prompt as `session_id` and `root_turn_id`.
-The event carries the root session in `vntg.meta.parent_session_id`, even for
-nested agents. Missing IDs and same-session records produce no link.
-
-After an upgrade, recovery continues from the saved position in each rollout.
-It skips requests the previous version already processed. The plugin keeps a
-local receipt for each link so later requests for the same pair skip it.
 
 ## Measuring the outbox
 

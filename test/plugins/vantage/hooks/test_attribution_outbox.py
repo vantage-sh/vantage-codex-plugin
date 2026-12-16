@@ -9,7 +9,6 @@ import shlex
 import shutil
 import sqlite3
 import threading
-import time
 import sys
 import subprocess
 import tempfile
@@ -843,7 +842,7 @@ class HookTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
 
     def child_rollout(self):
-        session = str(uuid.uuid4())
+        session = "00000000-0000-4000-8000-000000000001"
         self.db.execute(
             "INSERT INTO sessions(agent,session,home) VALUES ('codex',?,?)", (session, str(self.root))
         )
@@ -851,11 +850,10 @@ class HookTest(unittest.TestCase):
         folder.mkdir()
         path = folder / f"rollout-{session}.jsonl"
 
-        def append(turn, root_turn, days_ago=0, **fields):
-            when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days_ago)
+        def append(turn, root_turn, timestamp="2026-10-01T12:00:00Z", **fields):
             payload = {"thread_id": session, "turn_id": turn, "session_id": "root",
                        "root_turn_id": root_turn, "usage": {"input_tokens": 4}, **fields}
-            row = {"type": "token_usage_record", "timestamp": when.isoformat(), "payload": payload}
+            row = {"type": "token_usage_record", "timestamp": timestamp, "payload": payload}
             with path.open("a") as stream:
                 stream.write(json.dumps(row) + "\n")
 
@@ -871,16 +869,27 @@ class HookTest(unittest.TestCase):
             (store.TURN, "unread"), (store.REQUEST, "unread"), (store.LINEAGE, "unread"),
         ])
 
-    def test_lineage_skips_lines_rejected_as_invalid(self):
-        session, path, append = self.child_rollout()
-        append("a", "first")
-        with patch.object(store, "correlation", side_effect=TypeError):
-            recover(self.db)
+    def test_invalid_usage_does_not_claim_the_lineage_receipt(self):
+        _, _, append = self.child_rollout()
+        append("a", "first", usage="invalid")
+        recover(self.db)
         self.assertNotIn(store.LINEAGE, [e["event.name"] for e in self.payloads()])
-        self.assertEqual(self.db.execute("SELECT count(*) FROM lineage_receipts").fetchone()[0], 0)
+        append("a", "first")
+        recover(self.db)
+        self.assertEqual([e["turn.id"] for e in self.payloads() if e["event.name"] == store.LINEAGE], ["a"])
+
+    def test_lineage_preserves_receipts_from_the_timestamped_table(self):
+        _, _, append = self.child_rollout()
+        self.db.execute("CREATE TABLE lineage_receipts (event_id TEXT PRIMARY KEY, at_ns INTEGER NOT NULL) WITHOUT ROWID")
+        # The previous hook generated this ID for child turn "a" and root turn "first".
+        self.db.execute("INSERT INTO lineage_receipts VALUES ('0601ba12-2922-5fc5-b39c-fe91f33cf897', 123)")
+        append("a", "first")
+        append("b", "second")
+        recover(self.db)
+        self.assertEqual([e["turn.id"] for e in self.payloads() if e["event.name"] == store.LINEAGE], ["b"])
 
     def test_lineage_tracks_each_root_per_child_turn_across_delivery(self):
-        session, path, append = self.child_rollout()
+        session, _, append = self.child_rollout()
         append("a", "first")
         append("a", "first")
         append("b", "second")
@@ -891,7 +900,7 @@ class HookTest(unittest.TestCase):
         append("f", "inherited", thread_id="another")
         append("g", "missing", session_id=None)
         recover(self.db)
-        links = [e for e in self.payloads() if e["event.name"] == store.LINEAGE]
+        links = [e for e in self.payloads() if e["event.name"] == "vntg.event.turn_lineage"]
         self.assertEqual([(e["turn.id"], e["vntg.meta.root_turn_id"]) for e in links],
                          [("a", "first"), ("b", "second"), ("b", "conflict")])
         self.assertEqual(len({e["event_id"] for e in links}), 3)
@@ -904,17 +913,17 @@ class HookTest(unittest.TestCase):
             self.assertNotIn("fp.input_tokens", link)
         with patch.object(store, "export"):
             drain(self.db)
-        with patch.object(store.time, "time_ns", return_value=time.time_ns() + 30 * 86400 * 10**9):
-            recover(self.db)
-            append("a", "first")
-            recover(self.db)
+        append("a", "first", timestamp="2026-10-31T12:00:00Z")
+        with closing(store.connect()) as db:
+            recover(db)
         self.assertEqual([e["event.name"] for e in self.payloads()], [store.REQUEST])
 
     def test_lineage_respects_opt_in(self):
-        session, path, append = self.child_rollout()
-        append("before", "first", days_ago=32)
-        append("after", "second", days_ago=30)
-        with patch.object(store, "OPT_IN", time.time_ns() - 31 * 86400 * 10**9), patch.object(store, "HOME", self.root):
+        _, _, append = self.child_rollout()
+        append("before", "first", timestamp="2026-09-30T23:59:59Z")
+        append("after", "second")
+        opt_in = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
+        with patch.object(store, "OPT_IN", int(opt_in.timestamp()) * 10**9), patch.object(store, "HOME", self.root):
             recover(self.db)
         self.assertEqual([e["turn.id"] for e in self.payloads() if e["event.name"] == store.LINEAGE], ["after"])
 

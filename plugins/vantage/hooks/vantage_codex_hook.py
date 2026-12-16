@@ -661,7 +661,6 @@ def connect():
         INSERT OR IGNORE INTO sender(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS recovery_queue (session TEXT PRIMARY KEY, generation INTEGER);
         CREATE TABLE IF NOT EXISTS rollout_paths (session TEXT PRIMARY KEY, path TEXT);
-        CREATE TABLE IF NOT EXISTS lineage_receipts (event_id TEXT PRIMARY KEY, at_ns INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS model_request_receipts (name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS versions_at (agent TEXT, session TEXT, at_ns INTEGER, version TEXT,
             PRIMARY KEY(agent,session,at_ns));
@@ -904,16 +903,32 @@ def following_rate_limits(stream, offset, request):
     return fallback if status_lines == 1 else None
 
 
+def prepare_lineage_receipts(db):
+    # Recovery owns worker.lock, so an older sender has finished using the timestamped table.
+    columns = [row[1] for row in db.execute("PRAGMA table_info(lineage_receipts)")]
+    create = "CREATE TABLE lineage_receipts (event_id TEXT PRIMARY KEY) WITHOUT ROWID"
+    if not columns:
+        db.execute(create)
+    elif "at_ns" in columns:
+        with write(db):
+            db.execute("ALTER TABLE lineage_receipts RENAME TO old_lineage_receipts")
+            db.execute(create)
+            db.execute("INSERT INTO lineage_receipts SELECT event_id FROM old_lineage_receipts")
+            db.execute("DROP TABLE old_lineage_receipts")
+
+
 def record_lineage(db, key, payload, timestamp):
-    # Codex uses session_id for the root session and thread_id for the thread doing the work.
-    # A resumed child can serve another root turn. Preserve distinct edges, including conflicts.
+    # The reporting view pairs parent_session_id with root_turn_id, even for nested agents.
     root_session = identifier(payload.get("session_id"))
     root_turn = identifier(payload.get("root_turn_id"))
     if not root_session or not root_turn or root_session == key[1]:
         return
     identity = json.dumps([LINEAGE, *key, root_session, root_turn], separators=(",", ":"))
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
-    if not db.execute("INSERT OR IGNORE INTO lineage_receipts VALUES (?,?)", (event_id, timestamp)).rowcount:
+    receipt = db.execute(
+        "INSERT INTO lineage_receipts (event_id) VALUES (?) ON CONFLICT(event_id) DO NOTHING", (event_id,)
+    )
+    if receipt.rowcount == 0:
         return
     enqueue(db, LINEAGE, key, {
         "vntg.meta.source_provider": "codex",
@@ -973,6 +988,7 @@ def project(db, session, offset, line, stream):
 
 
 def recover(db, targets=None, *, after_chunk=None):
+    prepare_lineage_receipts(db)
     sessions = db.execute("SELECT session,home,offset FROM sessions WHERE agent='codex'")
     by_home = {str(HOME): {}} if OPT_IN else {}
     for session, home, offset in sessions:
