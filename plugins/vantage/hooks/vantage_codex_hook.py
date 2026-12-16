@@ -399,6 +399,8 @@ def git_observation(db, cwd, salt, *, observe=True):
 REQUEST = "vantage.request_correlation"
 TURN = "vantage.turn_attribution"
 TURN_EXECUTION_TAGS = ("hooks_ran", "classifier_ran")
+PR_IDENTITY_TAGS = ("pull_request_id", "pull_request_url", "pull_request_provider")
+PR_TAGS = (*PR_IDENTITY_TAGS, "pull_request_title", "pull_request_opened_at")
 HOOK_EVENTS_ATTRIBUTE = "vantage.plugin.hook_events"
 HOME = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -632,6 +634,10 @@ def connect():
         CREATE TABLE IF NOT EXISTS turns (
             agent TEXT, session TEXT, turn TEXT, revision INTEGER, state TEXT,
             PRIMARY KEY(agent, session, turn));
+        CREATE TABLE IF NOT EXISTS codex_turn_roots (
+            session TEXT, turn TEXT, root_session TEXT, root_turn TEXT,
+            PRIMARY KEY(session, turn)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS codex_turn_roots_by_root ON codex_turn_roots(root_session, root_turn);
         CREATE TABLE IF NOT EXISTS prompt_contexts (
             agent TEXT, session TEXT, turn TEXT, context TEXT, classified INTEGER DEFAULT 0,
             PRIMARY KEY(agent, session, turn));
@@ -751,8 +757,65 @@ def encode_snapshot(state):
     return encoded
 
 
+def classifier_tags(state):
+    return {name: value for name, value in state["tags"].items() if name not in TURN_EXECUTION_TAGS}
+
+
+def record_turn_root(db, key, payload):
+    # Codex supplies the initiating session and turn even for nested agents.
+    root = identifier(payload.get("session_id")), identifier(payload.get("root_turn_id"))
+    if not all(root) or root[0] == key[1]:
+        return {}
+
+    child = key[1:]
+    previous = db.execute(
+        "SELECT root_session, root_turn FROM codex_turn_roots WHERE session=? AND turn=?", child
+    ).fetchone()
+    if previous:
+        if previous == root or previous[0] is None:
+            return {}
+        # A conflicting pair permanently disqualifies this child turn from inheritance.
+        db.execute("UPDATE codex_turn_roots SET root_session=NULL, root_turn=NULL WHERE session=? AND turn=?", child)
+        return {"inherited_tags": {}}
+
+    db.execute("INSERT INTO codex_turn_roots VALUES (?,?,?,?)", (*child, *root))
+    row = db.execute("SELECT state FROM turns WHERE agent='codex' AND session=? AND turn=?", root).fetchone()
+    return {"inherited_tags": classifier_tags(json.loads(row[0])) if row else {}}
+
+
+def exported_snapshot(state):
+    # Keep inherited tags out of the classifier context reused by subsequent prompts.
+    direct = classifier_tags(state)
+    inherited = state.get("inherited_tags", {})
+    execution = {name: "true" for name in TURN_EXECUTION_TAGS if state.get(name) is True}
+    ticket = state["git"][-1]["facts"].get("ticket") if state["git"] else None
+    git = {"ticket_id": ticket} if ticket and "ticket_id" not in direct else {}
+    github = state.get("github_pr_tags", {})
+    if github and any(name in direct and direct[name] != github.get(name) for name in PR_IDENTITY_TAGS):
+        github = {}
+    # Never combine one PR's identity with another PR's URL or title.
+    if github or any(name in direct for name in PR_IDENTITY_TAGS):
+        inherited = {k: v for k, v in inherited.items() if k not in PR_TAGS}
+
+    exported = {**state, "tags": {**inherited, **git, **github, **direct, **execution}}
+    exported.pop("github_pr_tags", None)
+    exported.pop("inherited_tags", None)
+    exported.pop("cleared_tags", None)
+    exported.pop("tags_replaced", None)
+    sources = {
+        **dict.fromkeys(inherited, "inherited"),
+        **dict.fromkeys(git, "git"),
+        **dict.fromkeys(github, "github"),
+        **{name: source for name, source in state.get("tag_sources", {}).items() if name in direct},
+        **dict.fromkeys(execution, "plugin"),
+    }
+    if sources or "tag_sources" in state:
+        exported["tag_sources"] = sources
+    return exported
+
+
 def snapshot(
-    db, key, *, facts=None, changes=None, tags=None, tag_source="manual", timestamp=None
+    db, key, *, facts=None, changes=None, tags=None, tag_source="manual", replace=False, timestamp=None
 ):
     row = db.execute(
         "SELECT revision,state FROM turns WHERE agent=? AND session=? AND turn=?", key
@@ -760,7 +823,7 @@ def snapshot(
     revision, state = (
         (row[0], json.loads(row[1])) if row else (0, {"tags": {}, "git": []})
     )
-    previous = json.dumps(state, sort_keys=True)
+    previous_tags = classifier_tags(state)
     if facts and (not state["git"] or state["git"][-1]["facts"] != facts):
         state["git"].append({"at_ns": time.time_ns(), "facts": facts})
     for k, v in (changes or {}).items():
@@ -770,40 +833,40 @@ def snapshot(
         ):
             continue
         state[k] = v
+    cleared = set(state.pop("cleared_tags", []))
     for name, value in (tags or {}).items():
         if value is None:
             state["tags"].pop(name, None)
-            state.setdefault("tag_sources", {}).pop(name, None)
+            state.get("tag_sources", {}).pop(name, None)
+            cleared.add(name)
         else:
+            cleared.discard(name)
             state["tags"][name] = value
             state.setdefault("tag_sources", {})[name] = tag_source
+
+    direct = classifier_tags(state)
+    inherited = state.pop("inherited_tags", {})
+    if replace and not state.get("classifier_ran"):
+        state["tags_replaced"] = True
+    if not state.get("classifier_ran") and not state.get("tags_replaced"):
+        if cleared:
+            state["cleared_tags"] = sorted(cleared)
+        inherited = {k: v for k, v in inherited.items() if k not in direct and k not in cleared}
+        if inherited:
+            state["inherited_tags"] = inherited
+
     encoded = encode_snapshot(state)
-    if row and previous == encoded:
+    if row and row[1] == encoded:
+        return
+    exported = exported_snapshot(state)
+    # A local clear or a root edit hidden by child metadata can leave the export unchanged.
+    if row and previous_tags == direct and exported_snapshot(json.loads(row[1])) == exported:
+        db.execute("UPDATE turns SET state=? WHERE agent=? AND session=? AND turn=?", (encoded, *key))
         return
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
-    classifier_tags = {name: value for name, value in state["tags"].items() if name not in TURN_EXECUTION_TAGS}
-    execution_tags = {name: "true" for name in TURN_EXECUTION_TAGS if state.get(name) is True}
-    ticket = state["git"][-1]["facts"].get("ticket") if state["git"] else None
-    git_tags = {"ticket_id": ticket} if ticket and "ticket_id" not in classifier_tags else {}
-    github_tags = state.get("github_pr_tags", {})
-    if git_tags or github_tags or execution_tags or classifier_tags != state["tags"]:
-        if github_tags and any(
-            name in classifier_tags and classifier_tags[name] != github_tags.get(name)
-            for name in ("pull_request_id", "pull_request_url", "pull_request_provider")
-        ):
-            github_tags = {}
-        exported = {**state, "tags": {**git_tags, **github_tags, **classifier_tags, **execution_tags}}
-        exported.pop("github_pr_tags", None)
-        exported["tag_sources"] = {
-            **dict.fromkeys(git_tags, "git"),
-            **dict.fromkeys(github_tags, "github"),
-            **{name: source for name, source in state.get("tag_sources", {}).items() if name not in TURN_EXECUTION_TAGS},
-            **dict.fromkeys(execution_tags, "plugin"),
-        }
-        encoded = encode_snapshot(exported)
-    attrs = {"revision": revision + 1, "state": encoded}
+    attrs = {"revision": revision + 1, "state": encode_snapshot(exported)}
     if key[0] == "codex":
         events = db.execute(
             "SELECT managed_hook_events FROM sessions WHERE agent=? AND session IN (?,?) "
@@ -813,6 +876,14 @@ def snapshot(
         if events:
             attrs[HOOK_EVENTS_ATTRIBUTE] = events[0]
     enqueue(db, TURN, key, attrs, timestamp=timestamp)
+
+    # Only direct classifier changes propagate. Inherited tags never pass through a child.
+    if key[0] == "codex" and previous_tags != direct:
+        children = db.execute(
+            "SELECT session, turn FROM codex_turn_roots WHERE root_session=? AND root_turn=?", key[1:]
+        ).fetchall()
+        for session, turn in children:
+            snapshot(db, ("codex", session, turn), changes={"inherited_tags": direct}, timestamp=timestamp)
 
 
 def correlation(
@@ -923,13 +994,15 @@ def project(db, session, offset, line, stream):
     ns = int(when.timestamp() * 1e9)
     if OPT_IN and ns < OPT_IN:
         return
+    if not isinstance(p.get("usage"), dict):
+        raise ValueError("invalid token usage")
     response = identifier(p.get("response_id"))
     event_id = str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"codex:{session}:{response or offset}")
     )
-    snapshot(
-        db, key, changes={"first_seen_ns": ns, "first_source": "rollout"}, timestamp=ns
-    )
+    changes = {"first_seen_ns": ns, "first_source": "rollout"}
+    changes.update(record_turn_root(db, key, p))
+    snapshot(db, key, changes=changes, timestamp=ns)
     rate_limits = following_rate_limits(stream, offset + len(line), p)
     if rate_limits is None:
         db.execute(
@@ -993,6 +1066,8 @@ def recover(db, targets=None, *, after_chunk=None):
                             break
                         with write(db):
                             for start, line in lines:
+                                # A rejected line must leave neither a partial snapshot nor a root link.
+                                db.execute("SAVEPOINT rollout_line")
                                 try:
                                     project(db, session, start, line, stream)
                                 except (
@@ -1002,10 +1077,11 @@ def recover(db, targets=None, *, after_chunk=None):
                                     AttributeError,
                                     OverflowError,
                                 ):
-                                    # Count malformed completed lines without recording their contents.
+                                    db.execute("ROLLBACK TO rollout_line")
                                     db.execute(
                                         "INSERT INTO diagnostics VALUES ('invalid_rollout',1) ON CONFLICT(name) DO UPDATE SET count=count+1"
                                     )
+                                db.execute("RELEASE rollout_line")
                             db.execute(
                                 "UPDATE sessions SET offset=? WHERE agent='codex' AND session=?",
                                 (stream.tell(), session),
@@ -1605,7 +1681,7 @@ def main():
                 if args.replace is not None:
                     tags.update({name: None for name in previous if name not in tags})
                 changes = {"classifier_ran": True} if args.source == "inferred" and args.replace is not None else None
-                snapshot(db, key, tags=tags, tag_source=args.source, changes=changes)
+                snapshot(db, key, tags=tags, tag_source=args.source, replace=args.replace is not None, changes=changes)
                 db.execute("UPDATE prompt_contexts SET classified=1 WHERE agent=? AND session=? AND turn=?", key)
             launch(db, False, force=True)
         elif args.action == "status":

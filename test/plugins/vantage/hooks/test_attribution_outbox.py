@@ -9,7 +9,6 @@ import shlex
 import shutil
 import sqlite3
 import threading
-import time
 import sys
 import subprocess
 import tempfile
@@ -62,9 +61,9 @@ class HookTest(unittest.TestCase):
             handle(self.db, "codex", payload)
         return json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
 
-    def tag(self, turn, *args):
+    def tag(self, turn, *args, session="s"):
         with patch.object(store, "load_connection"), patch.object(
-            sys, "argv", ["hook", "tag", "codex", "s", turn, *args]
+            sys, "argv", ["hook", "tag", "codex", session, turn, *args]
         ):
             store.main()
 
@@ -841,6 +840,207 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(worker.wait(timeout=10), 0)
             self.assertEqual(db.execute("SELECT failures FROM sender").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+
+    def child_rollout(self):
+        session = str(uuid.uuid4())
+        self.db.execute(
+            "INSERT INTO sessions(agent,session,home) VALUES ('codex',?,?)", (session, str(self.root))
+        )
+        folder = self.root / "sessions"
+        folder.mkdir()
+        path = folder / f"rollout-{session}.jsonl"
+
+        def append(turn, root_turn, timestamp="2026-10-01T12:00:00Z", **fields):
+            payload = {"thread_id": session, "turn_id": turn, "session_id": "s",
+                       "root_turn_id": root_turn, "usage": {"input_tokens": 4}, **fields}
+            row = {"type": "token_usage_record", "timestamp": timestamp, "payload": payload}
+            with path.open("a") as stream:
+                stream.write(json.dumps(row) + "\n")
+
+        return session, path, append
+
+    def turn_states(self, session, turn):
+        return [json.loads(e["state"]) for e in self.payloads()
+                if e["event.name"] == store.TURN and (e["session.id"], e["turn.id"]) == (session, turn)]
+
+    def test_reused_child_thread_inherits_classifier_tags_from_the_exact_root(self):
+        self.submit("first")
+        self.tag("first", "--source", "inferred", "--replace", "purpose=development", "issue_id=ABC-1",
+                 "team=platform", "classifier_ran=false", "hooks_ran=false")
+        self.submit("second")
+        self.tag("second", "--source", "inferred", "--replace", "project=billing")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        append("b", "second")
+        append("a", "first", timestamp="2026-10-31T12:00:00Z")
+        recover(self.db)
+
+        first, = self.turn_states(session, "a")
+        second, = self.turn_states(session, "b")
+        self.assertEqual(first["tags"], {"purpose": "development", "issue_id": "ABC-1", "team": "platform"})
+        self.assertEqual(first["tag_sources"], dict.fromkeys(first["tags"], "inherited"))
+        self.assertNotIn("inherited_tags", first)
+        self.assertNotIn("classifier_ran", first)
+        self.assertEqual(second["tags"], {"project": "billing"})
+        self.assertEqual([e["event.name"] for e in self.payloads() if e["session.id"] == session],
+                         [store.TURN, store.REQUEST, store.TURN, store.REQUEST, store.REQUEST])
+
+    def test_late_root_tag_changes_revise_only_affected_child_snapshots(self):
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        self.tag("a", "--set", "issue_id=CHILD-1", session=session)
+        with patch.object(store, "export"):
+            drain(self.db)
+        self.submit("first")
+        self.tag("first", "--set", "team=core", "--set", "issue_id=ROOT-1")
+        self.tag("first", "--set", "issue_id=ROOT-2")
+        self.tag("first", "--set", "team=platform")
+        self.tag("first", "--clear", "team")
+
+        states = self.turn_states(session, "a")
+        self.assertEqual([s["tags"] for s in states], [
+            {"issue_id": "CHILD-1", "team": "core"},
+            {"issue_id": "CHILD-1", "team": "platform"},
+            {"issue_id": "CHILD-1"},
+        ])
+        self.assertEqual(states[0]["tag_sources"], {"issue_id": "manual", "team": "inherited"})
+        self.assertEqual([e["revision"] for e in self.payloads() if e["session.id"] == session], [3, 4, 5])
+
+    def test_manual_replace_skips_unchanged_snapshots_and_clears_inherited_tags(self):
+        self.submit("first")
+        before = self.payloads()
+        self.tag("first", "--replace")
+        self.assertEqual(self.payloads(), before)
+
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        self.tag("a", "--replace", session=session)
+        self.tag("first", "--set", "purpose=review", "--set", "project=billing")
+        self.assertEqual([s["tags"] for s in self.turn_states(session, "a")], [{"purpose": "development"}, {}])
+
+    def test_child_classification_and_explicit_clears_take_precedence(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        for turn in ("direct", "empty", "issue", "cleared"):
+            append(turn, "first")
+        self.submit("direct", session=session)
+        self.tag("direct", "--set", "purpose=review", session=session)
+        recover(self.db)
+        self.tag("empty", "--source", "inferred", "--replace", session=session)
+        self.tag("issue", "--source", "inferred", "--replace", "issue_id=ABC-1", session=session)
+        self.tag("cleared", "--clear", "purpose", session=session)
+        self.tag("first", "--set", "purpose=research", "--set", "team=core")
+
+        self.assertEqual(self.turn_states(session, "direct")[-1]["tags"],
+                         {"purpose": "review", "hooks_ran": "true", "team": "core"})
+        self.assertEqual(self.turn_states(session, "empty")[-1]["tags"], {"classifier_ran": "true"})
+        self.assertEqual(self.turn_states(session, "issue")[-1]["tags"], {"issue_id": "ABC-1", "classifier_ran": "true"})
+        cleared = self.turn_states(session, "cleared")[-1]
+        self.assertEqual(cleared["tags"], {"team": "core"})
+        self.assertNotIn("cleared_tags", cleared)
+
+    def test_clears_before_recovery_apply_to_late_root_tags(self):
+        session, _, append = self.child_rollout()
+        for turn in ("partial", "all"):
+            store.snapshot(self.db, ("codex", session, turn))
+            append(turn, "first")
+        self.tag("partial", "--clear", "team", session=session)
+        self.tag("all", "--replace", session=session)
+        self.submit("first")
+        self.tag("first", "--set", "team=core", "--set", "project=billing")
+        recover(self.db)
+        self.assertEqual(self.turn_states(session, "partial")[-1]["tags"], {"project": "billing"})
+        self.assertEqual(self.turn_states(session, "all")[-1]["tags"], {})
+        self.tag("partial", "--set", "team=docs", session=session)
+        self.assertEqual(self.turn_states(session, "partial")[-1]["tags"], {"project": "billing", "team": "docs"})
+
+    def test_child_keeps_its_own_git_and_github_observations(self):
+        root = ("codex", "s", "first")
+        store.snapshot(self.db, root, facts={"ticket": "ROOT-1"},
+                       changes={"github_pr_tags": {"pull_request_title": "Root PR"}}, tags={"team": "core"})
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        append("b", "first")
+        child = ("codex", session, "b")
+        store.snapshot(self.db, child, facts={"ticket": "CHILD-1"},
+                       changes={"github_pr_tags": {"pull_request_id": "org/core#2"}})
+        recover(self.db)
+        self.assertEqual(self.turn_states(session, "a")[-1]["tags"], {"team": "core"})
+        before = self.turn_states(session, "b")
+        self.tag("first", "--set", "ticket_id=ROOT-2", "--set", "pull_request_id=org/core#1",
+                 "--set", "pull_request_url=https://github.com/org/core/pull/1")
+        self.assertEqual(self.turn_states(session, "a")[-1]["tags"]["ticket_id"], "ROOT-2")
+        self.assertEqual(self.turn_states(session, "b"), before)
+        state = self.turn_states(session, "b")[-1]
+        self.assertEqual(state["tags"], {"ticket_id": "CHILD-1", "pull_request_id": "org/core#2", "team": "core"})
+        self.assertEqual(state["tag_sources"], {"ticket_id": "git", "pull_request_id": "github", "team": "inherited"})
+
+    def test_inherited_tags_do_not_skip_classification_or_seed_followup_prompts(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        self.assertNotIn("Current attribution", self.submit("a", session=session))
+        self.assertEqual(self.turn_states(session, "a")[-1]["tags"], {"purpose": "development", "hooks_ran": "true"})
+        self.assertNotIn("Current attribution", self.submit("b", session=session))
+        self.assertEqual(self.turn_states(session, "b")[-1]["tags"], {"hooks_ran": "true"})
+
+    def test_conflicting_roots_withdraw_inheritance_across_restarts(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=research")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        append("a", "first", session_id="other")
+        append("a", "first")
+        with closing(store.connect()) as db:
+            recover(db)
+        self.tag("first", "--set", "purpose=development")
+        self.assertEqual([s["tags"] for s in self.turn_states(session, "a")], [{"purpose": "research"}, {}])
+
+    def test_rejected_requests_cannot_create_or_invalidate_root_links(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        # The timestamp parses, but its nanoseconds overflow SQLite during enqueue.
+        append("b", "first", timestamp="2300-01-01T00:00:00Z")
+        append("a", "other", timestamp="2300-01-01T00:00:00Z")
+        append("c", "first")
+        recover(self.db)
+        self.tag("first", "--set", "purpose=research")
+
+        self.assertEqual(self.db.execute("SELECT count FROM diagnostics WHERE name='invalid_rollout'").fetchone(), (2,))
+        self.assertEqual(self.turn_states(session, "b"), [])
+        for turn in ("a", "c"):
+            self.assertEqual([s["tags"] for s in self.turn_states(session, turn)],
+                             [{"purpose": "development"}, {"purpose": "research"}])
+
+    def test_only_valid_unread_requests_after_opt_in_link_to_a_root(self):
+        self.submit("first")
+        session, path, append = self.child_rollout()
+        append("processed", "first")
+        self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (path.stat().st_size, session))
+        append("before", "first", timestamp="2026-09-30T23:59:59Z")
+        append("copied", "first", thread_id="another")
+        append("invalid", "first", usage="invalid")
+        append("missing", None)
+        append("same", "first", session_id=session)
+        append("valid", "first")
+        opt_in = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
+        with patch.object(store, "OPT_IN", int(opt_in.timestamp()) * 10**9), patch.object(store, "HOME", self.root):
+            recover(self.db)
+        self.tag("first", "--set", "purpose=development")
+        self.submit("first", session=session)
+        self.tag("first", "--set", "purpose=research", session=session)
+        linked = [e["turn.id"] for e in self.payloads() if e["session.id"] == session and e["event.name"] == store.TURN
+                  and json.loads(e["state"]).get("tag_sources", {}).get("purpose") == "inherited"]
+        self.assertEqual(linked, ["valid"])
 
     def test_recovery_handles_partial_lines_parent_history_and_retries(self):
         session = str(uuid.uuid4())
