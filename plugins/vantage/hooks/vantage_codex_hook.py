@@ -758,7 +758,7 @@ def encode_snapshot(state):
 def record_turn_root(db, key, payload):
     # Codex supplies the initiating session and turn even for nested agents.
     root = identifier(payload.get("session_id")), identifier(payload.get("root_turn_id"))
-    if not all(root) or root[0] == key[1] or not isinstance(payload.get("usage"), dict):
+    if not all(root) or root[0] == key[1]:
         return {}
 
     child = key[1:]
@@ -976,6 +976,8 @@ def project(db, session, offset, line, stream):
     ns = int(when.timestamp() * 1e9)
     if OPT_IN and ns < OPT_IN:
         return
+    if not isinstance(p.get("usage"), dict):
+        raise ValueError("invalid token usage")
     response = identifier(p.get("response_id"))
     event_id = str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"codex:{session}:{response or offset}")
@@ -1046,6 +1048,8 @@ def recover(db, targets=None, *, after_chunk=None):
                             break
                         with write(db):
                             for start, line in lines:
+                                # A rejected line must leave neither a partial snapshot nor a root link.
+                                db.execute("SAVEPOINT rollout_line")
                                 try:
                                     project(db, session, start, line, stream)
                                 except (
@@ -1055,10 +1059,11 @@ def recover(db, targets=None, *, after_chunk=None):
                                     AttributeError,
                                     OverflowError,
                                 ):
-                                    # Count malformed completed lines without recording their contents.
+                                    db.execute("ROLLBACK TO rollout_line")
                                     db.execute(
                                         "INSERT INTO diagnostics VALUES ('invalid_rollout',1) ON CONFLICT(name) DO UPDATE SET count=count+1"
                                     )
+                                db.execute("RELEASE rollout_line")
                             db.execute(
                                 "UPDATE sessions SET offset=? WHERE agent='codex' AND session=?",
                                 (stream.tell(), session),
@@ -1651,13 +1656,15 @@ def main():
                 ).fetchone()
                 if not row:
                     parser.error("unknown turn")
-                previous = json.loads(row[0])["tags"]
+                state = json.loads(row[0])
+                previous = state["tags"]
                 final_names = set(previous) | tags.keys() if args.set else tags.keys()
                 if len(final_names) > 32:
                     parser.error("at most 32 dimensions per turn")
                 if args.replace is not None:
                     tags.update({name: None for name in previous if name not in tags})
-                    tags.setdefault("purpose", None)
+                    if state.get("inherited_purpose"):
+                        tags.setdefault("purpose", None)
                 changes = {"classifier_ran": True} if args.source == "inferred" and args.replace is not None else None
                 snapshot(db, key, tags=tags, tag_source=args.source, changes=changes)
                 db.execute("UPDATE prompt_contexts SET classified=1 WHERE agent=? AND session=? AND turn=?", key)

@@ -903,21 +903,37 @@ class HookTest(unittest.TestCase):
         ])
         self.assertEqual([e["revision"] for e in self.payloads() if e["session.id"] == session], [3, 4, 5])
 
+    def test_manual_replace_is_a_noop_without_a_purpose_and_clears_inherited_purpose(self):
+        self.submit("first")
+        before = self.payloads()
+        self.tag("first", "--replace")
+        self.assertEqual(self.payloads(), before)
+
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        self.tag("a", "--replace", session=session)
+        self.tag("first", "--set", "purpose=review")
+        self.assertEqual([s["tags"] for s in self.turn_states(session, "a")], [{"purpose": "development"}, {}])
+
     def test_child_classification_and_explicit_clears_take_precedence(self):
         self.submit("first")
         self.tag("first", "--set", "purpose=development")
         session, _, append = self.child_rollout()
-        for turn in ("direct", "empty", "cleared"):
+        for turn in ("direct", "empty", "issue", "cleared"):
             append(turn, "first")
         self.submit("direct", session=session)
         self.tag("direct", "--set", "purpose=review", session=session)
         recover(self.db)
         self.tag("empty", "--source", "inferred", "--replace", session=session)
+        self.tag("issue", "--source", "inferred", "--replace", "issue_id=ABC-1", session=session)
         self.tag("cleared", "--clear", "purpose", session=session)
         self.tag("first", "--set", "purpose=research")
 
         self.assertEqual(self.turn_states(session, "direct")[-1]["tags"], {"purpose": "review", "hooks_ran": "true"})
         self.assertEqual(self.turn_states(session, "empty")[-1]["tags"], {"classifier_ran": "true"})
+        self.assertEqual(self.turn_states(session, "issue")[-1]["tags"], {"issue_id": "ABC-1", "classifier_ran": "true"})
         cleared = self.turn_states(session, "cleared")[-1]
         self.assertEqual(cleared["tags"], {})
         self.assertNotIn("purpose_cleared", cleared)
@@ -945,6 +961,24 @@ class HookTest(unittest.TestCase):
             recover(db)
         self.tag("first", "--set", "purpose=development")
         self.assertEqual([s["tags"] for s in self.turn_states(session, "a")], [{"purpose": "research"}, {}])
+
+    def test_rejected_requests_cannot_create_or_invalidate_root_links(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        # The timestamp parses, but its nanoseconds overflow SQLite during enqueue.
+        append("b", "first", timestamp="2300-01-01T00:00:00Z")
+        append("a", "other", timestamp="2300-01-01T00:00:00Z")
+        append("c", "first")
+        recover(self.db)
+        self.tag("first", "--set", "purpose=research")
+
+        self.assertEqual(self.db.execute("SELECT count FROM diagnostics WHERE name='invalid_rollout'").fetchone(), (2,))
+        self.assertEqual(self.turn_states(session, "b"), [])
+        for turn in ("a", "c"):
+            self.assertEqual([s["tags"] for s in self.turn_states(session, turn)],
+                             [{"purpose": "development"}, {"purpose": "research"}])
 
     def test_only_valid_unread_requests_after_opt_in_link_to_a_root(self):
         self.submit("first")
