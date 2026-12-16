@@ -61,9 +61,9 @@ class HookTest(unittest.TestCase):
             handle(self.db, "codex", payload)
         return json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
 
-    def tag(self, turn, *args):
+    def tag(self, turn, *args, session="s"):
         with patch.object(store, "load_connection"), patch.object(
-            sys, "argv", ["hook", "tag", "codex", "s", turn, *args]
+            sys, "argv", ["hook", "tag", "codex", session, turn, *args]
         ):
             store.main()
 
@@ -842,7 +842,7 @@ class HookTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
 
     def child_rollout(self):
-        session = "00000000-0000-4000-8000-000000000001"
+        session = str(uuid.uuid4())
         self.db.execute(
             "INSERT INTO sessions(agent,session,home) VALUES ('codex',?,?)", (session, str(self.root))
         )
@@ -851,7 +851,7 @@ class HookTest(unittest.TestCase):
         path = folder / f"rollout-{session}.jsonl"
 
         def append(turn, root_turn, timestamp="2026-10-01T12:00:00Z", **fields):
-            payload = {"thread_id": session, "turn_id": turn, "session_id": "root",
+            payload = {"thread_id": session, "turn_id": turn, "session_id": "s",
                        "root_turn_id": root_turn, "usage": {"input_tokens": 4}, **fields}
             row = {"type": "token_usage_record", "timestamp": timestamp, "payload": payload}
             with path.open("a") as stream:
@@ -859,73 +859,113 @@ class HookTest(unittest.TestCase):
 
         return session, path, append
 
-    def test_lineage_starts_at_the_saved_rollout_offset(self):
+    def turn_states(self, session, turn):
+        return [json.loads(e["state"]) for e in self.payloads()
+                if e["event.name"] == store.TURN and (e["session.id"], e["turn.id"]) == (session, turn)]
+
+    def test_reused_child_thread_inherits_only_the_exact_root_purpose(self):
+        self.submit("first")
+        self.tag("first", "--source", "inferred", "--replace", "purpose=development", "issue_id=ABC-1")
+        self.submit("second")
+        self.tag("second", "--set", "purpose=research")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        append("b", "second")
+        append("a", "first", timestamp="2026-10-31T12:00:00Z")
+        recover(self.db)
+
+        first, = self.turn_states(session, "a")
+        second, = self.turn_states(session, "b")
+        self.assertEqual(first["tags"], {"purpose": "development"})
+        self.assertEqual(first["tag_sources"], {"purpose": "inherited"})
+        self.assertNotIn("inherited_purpose", first)
+        self.assertNotIn("classifier_ran", first)
+        self.assertEqual(second["tags"], {"purpose": "research"})
+        self.assertEqual([e["event.name"] for e in self.payloads() if e["session.id"] == session],
+                         [store.TURN, store.REQUEST, store.TURN, store.REQUEST, store.REQUEST])
+
+    def test_late_root_purpose_corrections_and_removal_revise_only_the_child_snapshot(self):
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        self.tag("a", "--set", "issue_id=CHILD-1", session=session)
+        with patch.object(store, "export"):
+            drain(self.db)
+        self.submit("first")
+        self.tag("first", "--set", "purpose=research")
+        self.tag("first", "--set", "purpose=development")
+        self.tag("first", "--clear", "purpose")
+
+        self.assertEqual([s["tags"] for s in self.turn_states(session, "a")], [
+            {"issue_id": "CHILD-1", "purpose": "research"},
+            {"issue_id": "CHILD-1", "purpose": "development"},
+            {"issue_id": "CHILD-1"},
+        ])
+        self.assertEqual([e["revision"] for e in self.payloads() if e["session.id"] == session], [3, 4, 5])
+
+    def test_child_classification_and_explicit_clears_take_precedence(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        for turn in ("direct", "empty", "cleared"):
+            append(turn, "first")
+        self.submit("direct", session=session)
+        self.tag("direct", "--set", "purpose=review", session=session)
+        recover(self.db)
+        self.tag("empty", "--source", "inferred", "--replace", session=session)
+        self.tag("cleared", "--clear", "purpose", session=session)
+        self.tag("first", "--set", "purpose=research")
+
+        self.assertEqual(self.turn_states(session, "direct")[-1]["tags"], {"purpose": "review", "hooks_ran": "true"})
+        self.assertEqual(self.turn_states(session, "empty")[-1]["tags"], {"classifier_ran": "true"})
+        cleared = self.turn_states(session, "cleared")[-1]
+        self.assertEqual(cleared["tags"], {})
+        self.assertNotIn("purpose_cleared", cleared)
+
+    def test_inherited_purpose_does_not_skip_classification_or_seed_followup_prompts(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=development")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        self.assertNotIn("Current attribution", self.submit("a", session=session))
+        self.assertEqual(self.turn_states(session, "a")[-1]["tags"], {"purpose": "development", "hooks_ran": "true"})
+        self.assertNotIn("Current attribution", self.submit("b", session=session))
+        self.assertEqual(self.turn_states(session, "b")[-1]["tags"], {"hooks_ran": "true"})
+
+    def test_conflicting_roots_withdraw_inheritance_across_restarts(self):
+        self.submit("first")
+        self.tag("first", "--set", "purpose=research")
+        session, _, append = self.child_rollout()
+        append("a", "first")
+        recover(self.db)
+        append("a", "first", session_id="other")
+        append("a", "first")
+        with closing(store.connect()) as db:
+            recover(db)
+        self.tag("first", "--set", "purpose=development")
+        self.assertEqual([s["tags"] for s in self.turn_states(session, "a")], [{"purpose": "research"}, {}])
+
+    def test_only_valid_unread_requests_after_opt_in_link_to_a_root(self):
+        self.submit("first")
         session, path, append = self.child_rollout()
         append("processed", "first")
         self.db.execute("UPDATE sessions SET offset=? WHERE session=?", (path.stat().st_size, session))
-        append("unread", "second")
-        recover(self.db)
-        self.assertEqual([(e["event.name"], e["turn.id"]) for e in self.payloads()], [
-            (store.TURN, "unread"), (store.REQUEST, "unread"), (store.LINEAGE, "unread"),
-        ])
-
-    def test_invalid_usage_does_not_claim_the_lineage_receipt(self):
-        _, _, append = self.child_rollout()
-        append("a", "first", usage="invalid")
-        recover(self.db)
-        self.assertNotIn(store.LINEAGE, [e["event.name"] for e in self.payloads()])
-        append("a", "first")
-        recover(self.db)
-        self.assertEqual([e["turn.id"] for e in self.payloads() if e["event.name"] == store.LINEAGE], ["a"])
-
-    def test_lineage_preserves_receipts_from_the_timestamped_table(self):
-        _, _, append = self.child_rollout()
-        self.db.execute("CREATE TABLE lineage_receipts (event_id TEXT PRIMARY KEY, at_ns INTEGER NOT NULL) WITHOUT ROWID")
-        # The previous hook generated this ID for child turn "a" and root turn "first".
-        self.db.execute("INSERT INTO lineage_receipts VALUES ('0601ba12-2922-5fc5-b39c-fe91f33cf897', 123)")
-        append("a", "first")
-        append("b", "second")
-        recover(self.db)
-        self.assertEqual([e["turn.id"] for e in self.payloads() if e["event.name"] == store.LINEAGE], ["b"])
-
-    def test_lineage_tracks_each_root_per_child_turn_across_delivery(self):
-        session, _, append = self.child_rollout()
-        append("a", "first")
-        append("a", "first")
-        append("b", "second")
-        append("b", "conflict")
-        append("c", "same", session_id=session)
-        append("d", None)
-        append("e", "bad id")
-        append("f", "inherited", thread_id="another")
-        append("g", "missing", session_id=None)
-        recover(self.db)
-        links = [e for e in self.payloads() if e["event.name"] == "vntg.event.turn_lineage"]
-        self.assertEqual([(e["turn.id"], e["vntg.meta.root_turn_id"]) for e in links],
-                         [("a", "first"), ("b", "second"), ("b", "conflict")])
-        self.assertEqual(len({e["event_id"] for e in links}), 3)
-        for link in links:
-            self.assertEqual(link["session.id"], session)
-            self.assertEqual(link["vntg.meta.source_provider"], "codex")
-            self.assertEqual(link["vntg.meta.source"], "rollout")
-            self.assertEqual(link["vntg.meta.parent_session_id"], "root")
-            self.assertNotIn("state", link)
-            self.assertNotIn("fp.input_tokens", link)
-        with patch.object(store, "export"):
-            drain(self.db)
-        append("a", "first", timestamp="2026-10-31T12:00:00Z")
-        with closing(store.connect()) as db:
-            recover(db)
-        self.assertEqual([e["event.name"] for e in self.payloads()], [store.REQUEST])
-
-    def test_lineage_respects_opt_in(self):
-        _, _, append = self.child_rollout()
         append("before", "first", timestamp="2026-09-30T23:59:59Z")
-        append("after", "second")
+        append("copied", "first", thread_id="another")
+        append("invalid", "first", usage="invalid")
+        append("missing", None)
+        append("same", "first", session_id=session)
+        append("valid", "first")
         opt_in = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
         with patch.object(store, "OPT_IN", int(opt_in.timestamp()) * 10**9), patch.object(store, "HOME", self.root):
             recover(self.db)
-        self.assertEqual([e["turn.id"] for e in self.payloads() if e["event.name"] == store.LINEAGE], ["after"])
+        self.tag("first", "--set", "purpose=development")
+        self.submit("first", session=session)
+        self.tag("first", "--set", "purpose=research", session=session)
+        linked = [e["turn.id"] for e in self.payloads() if e["session.id"] == session and e["event.name"] == store.TURN
+                  and json.loads(e["state"]).get("tag_sources", {}).get("purpose") == "inherited"]
+        self.assertEqual(linked, ["valid"])
 
     def test_recovery_handles_partial_lines_parent_history_and_retries(self):
         session = str(uuid.uuid4())

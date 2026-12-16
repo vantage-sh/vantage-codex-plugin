@@ -398,7 +398,6 @@ def git_observation(db, cwd, salt, *, observe=True):
 
 REQUEST = "vantage.request_correlation"
 TURN = "vantage.turn_attribution"
-LINEAGE = "vntg.event.turn_lineage"
 TURN_EXECUTION_TAGS = ("hooks_ran", "classifier_ran")
 HOOK_EVENTS_ATTRIBUTE = "vantage.plugin.hook_events"
 HOME = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
@@ -633,6 +632,10 @@ def connect():
         CREATE TABLE IF NOT EXISTS turns (
             agent TEXT, session TEXT, turn TEXT, revision INTEGER, state TEXT,
             PRIMARY KEY(agent, session, turn));
+        CREATE TABLE IF NOT EXISTS codex_turn_roots (
+            session TEXT, turn TEXT, root_session TEXT, root_turn TEXT,
+            PRIMARY KEY(session, turn)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS codex_turn_roots_by_root ON codex_turn_roots(root_session, root_turn);
         CREATE TABLE IF NOT EXISTS prompt_contexts (
             agent TEXT, session TEXT, turn TEXT, context TEXT, classified INTEGER DEFAULT 0,
             PRIMARY KEY(agent, session, turn));
@@ -752,6 +755,28 @@ def encode_snapshot(state):
     return encoded
 
 
+def record_turn_root(db, key, payload):
+    # Codex supplies the initiating session and turn even for nested agents.
+    root = identifier(payload.get("session_id")), identifier(payload.get("root_turn_id"))
+    if not all(root) or root[0] == key[1] or not isinstance(payload.get("usage"), dict):
+        return {}
+
+    child = key[1:]
+    previous = db.execute(
+        "SELECT root_session, root_turn FROM codex_turn_roots WHERE session=? AND turn=?", child
+    ).fetchone()
+    if previous:
+        if previous == root or previous[0] is None:
+            return {}
+        # A conflicting pair permanently disqualifies this child turn from inheritance.
+        db.execute("UPDATE codex_turn_roots SET root_session=NULL, root_turn=NULL WHERE session=? AND turn=?", child)
+        return {"inherited_purpose": None}
+
+    db.execute("INSERT INTO codex_turn_roots VALUES (?,?,?,?)", (*child, *root))
+    row = db.execute("SELECT state FROM turns WHERE agent='codex' AND session=? AND turn=?", root).fetchone()
+    return {"inherited_purpose": json.loads(row[0])["tags"].get("purpose") if row else None}
+
+
 def snapshot(
     db, key, *, facts=None, changes=None, tags=None, tag_source="manual", timestamp=None
 ):
@@ -762,6 +787,7 @@ def snapshot(
         (row[0], json.loads(row[1])) if row else (0, {"tags": {}, "git": []})
     )
     previous = json.dumps(state, sort_keys=True)
+    previous_purpose = state["tags"].get("purpose")
     if facts and (not state["git"] or state["git"][-1]["facts"] != facts):
         state["git"].append({"at_ns": time.time_ns(), "facts": facts})
     for k, v in (changes or {}).items():
@@ -778,18 +804,31 @@ def snapshot(
         else:
             state["tags"][name] = value
             state.setdefault("tag_sources", {})[name] = tag_source
+    purpose = state["tags"].get("purpose")
+    classified = purpose is not None or state.get("classifier_ran")
+    if classified:
+        state.pop("purpose_cleared", None)
+    elif tags and "purpose" in tags:
+        state["purpose_cleared"] = True
+    if classified or state.get("purpose_cleared") or not state.get("inherited_purpose"):
+        state.pop("inherited_purpose", None)
     encoded = encode_snapshot(state)
     if row and previous == encoded:
         return
     db.execute(
         "INSERT OR REPLACE INTO turns VALUES (?,?,?,?,?)", (*key, revision + 1, encoded)
     )
+    # Keep the fallback out of local classifier tags and subsequent prompt reuse.
+    inherited = state.get("inherited_purpose")
     classifier_tags = {name: value for name, value in state["tags"].items() if name not in TURN_EXECUTION_TAGS}
     execution_tags = {name: "true" for name in TURN_EXECUTION_TAGS if state.get(name) is True}
     ticket = state["git"][-1]["facts"].get("ticket") if state["git"] else None
     git_tags = {"ticket_id": ticket} if ticket and "ticket_id" not in classifier_tags else {}
     github_tags = state.get("github_pr_tags", {})
-    if git_tags or github_tags or execution_tags or classifier_tags != state["tags"]:
+    if (
+        inherited or state.get("purpose_cleared") or git_tags or github_tags
+        or execution_tags or classifier_tags != state["tags"]
+    ):
         if github_tags and any(
             name in classifier_tags and classifier_tags[name] != github_tags.get(name)
             for name in ("pull_request_id", "pull_request_url", "pull_request_provider")
@@ -797,12 +836,17 @@ def snapshot(
             github_tags = {}
         exported = {**state, "tags": {**git_tags, **github_tags, **classifier_tags, **execution_tags}}
         exported.pop("github_pr_tags", None)
+        exported.pop("inherited_purpose", None)
+        exported.pop("purpose_cleared", None)
         exported["tag_sources"] = {
             **dict.fromkeys(git_tags, "git"),
             **dict.fromkeys(github_tags, "github"),
             **{name: source for name, source in state.get("tag_sources", {}).items() if name not in TURN_EXECUTION_TAGS},
             **dict.fromkeys(execution_tags, "plugin"),
         }
+        if inherited:
+            exported["tags"]["purpose"] = inherited
+            exported["tag_sources"]["purpose"] = "inherited"
         encoded = encode_snapshot(exported)
     attrs = {"revision": revision + 1, "state": encoded}
     if key[0] == "codex":
@@ -814,6 +858,14 @@ def snapshot(
         if events:
             attrs[HOOK_EVENTS_ATTRIBUTE] = events[0]
     enqueue(db, TURN, key, attrs, timestamp=timestamp)
+
+    # Only direct purpose changes fan out. Child revisions never pass the fallback on.
+    if key[0] == "codex" and previous_purpose != purpose:
+        children = db.execute(
+            "SELECT session, turn FROM codex_turn_roots WHERE root_session=? AND root_turn=?", key[1:]
+        ).fetchall()
+        for session, turn in children:
+            snapshot(db, ("codex", session, turn), changes={"inherited_purpose": purpose}, timestamp=timestamp)
 
 
 def correlation(
@@ -903,41 +955,6 @@ def following_rate_limits(stream, offset, request):
     return fallback if status_lines == 1 else None
 
 
-def prepare_lineage_receipts(db):
-    # Recovery owns worker.lock, so an older sender has finished using the timestamped table.
-    columns = [row[1] for row in db.execute("PRAGMA table_info(lineage_receipts)")]
-    create = "CREATE TABLE lineage_receipts (event_id TEXT PRIMARY KEY) WITHOUT ROWID"
-    if not columns:
-        db.execute(create)
-    elif "at_ns" in columns:
-        with write(db):
-            db.execute("ALTER TABLE lineage_receipts RENAME TO old_lineage_receipts")
-            db.execute(create)
-            db.execute("INSERT INTO lineage_receipts SELECT event_id FROM old_lineage_receipts")
-            db.execute("DROP TABLE old_lineage_receipts")
-
-
-def record_lineage(db, key, payload, timestamp):
-    # The reporting view pairs parent_session_id with root_turn_id, even for nested agents.
-    root_session = identifier(payload.get("session_id"))
-    root_turn = identifier(payload.get("root_turn_id"))
-    if not root_session or not root_turn or root_session == key[1]:
-        return
-    identity = json.dumps([LINEAGE, *key, root_session, root_turn], separators=(",", ":"))
-    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
-    receipt = db.execute(
-        "INSERT INTO lineage_receipts (event_id) VALUES (?) ON CONFLICT(event_id) DO NOTHING", (event_id,)
-    )
-    if receipt.rowcount == 0:
-        return
-    enqueue(db, LINEAGE, key, {
-        "vntg.meta.source_provider": "codex",
-        "vntg.meta.source": "rollout",
-        "vntg.meta.parent_session_id": root_session,
-        "vntg.meta.root_turn_id": root_turn,
-    }, timestamp=timestamp, event_id=event_id)
-
-
 def project(db, session, offset, line, stream):
     entry = json.loads(line)
     if entry.get("type") == "session_meta":
@@ -963,9 +980,9 @@ def project(db, session, offset, line, stream):
     event_id = str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"codex:{session}:{response or offset}")
     )
-    snapshot(
-        db, key, changes={"first_seen_ns": ns, "first_source": "rollout"}, timestamp=ns
-    )
+    changes = {"first_seen_ns": ns, "first_source": "rollout"}
+    changes.update(record_turn_root(db, key, p))
+    snapshot(db, key, changes=changes, timestamp=ns)
     rate_limits = following_rate_limits(stream, offset + len(line), p)
     if rate_limits is None:
         db.execute(
@@ -984,11 +1001,9 @@ def project(db, session, offset, line, stream):
         timestamp=ns,
         event_id=event_id,
     )
-    record_lineage(db, key, p, ns)
 
 
 def recover(db, targets=None, *, after_chunk=None):
-    prepare_lineage_receipts(db)
     sessions = db.execute("SELECT session,home,offset FROM sessions WHERE agent='codex'")
     by_home = {str(HOME): {}} if OPT_IN else {}
     for session, home, offset in sessions:
@@ -1642,6 +1657,7 @@ def main():
                     parser.error("at most 32 dimensions per turn")
                 if args.replace is not None:
                     tags.update({name: None for name in previous if name not in tags})
+                    tags.setdefault("purpose", None)
                 changes = {"classifier_ran": True} if args.source == "inferred" and args.replace is not None else None
                 snapshot(db, key, tags=tags, tag_source=args.source, changes=changes)
                 db.execute("UPDATE prompt_contexts SET classified=1 WHERE agent=? AND session=? AND turn=?", key)
